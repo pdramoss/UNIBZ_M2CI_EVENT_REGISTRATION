@@ -1,10 +1,36 @@
 import os
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from uuid import uuid4
 
 import pytest
 from playwright.sync_api import APIRequestContext, APIResponse, sync_playwright
+
+
+def _available_seats_becomes(
+    api: APIRequestContext, event_id: int, expected: int, timeout_seconds: float = 10.0
+) -> int:
+    """Poll an event's available_seats until it reaches expected, or give up.
+
+    This number is the one genuinely eventually-consistent value in the API: it
+    comes from a replica the events service maintains from the registrations
+    service's messages. Polling is the honest way to assert it -- a bare read
+    could win or lose a race that the design permits.
+    """
+    deadline = time.monotonic() + timeout_seconds
+    seats = None
+    while time.monotonic() < deadline:
+        response = api.get(f"/api/v1/events/{event_id}")
+        assert response.status == 200, response.text()
+        seats = response.json()["available_seats"]
+        if seats == expected:
+            return seats
+        time.sleep(0.25)
+    raise AssertionError(
+        f"available_seats for event {event_id} was {seats}, expected {expected} "
+        f"within {timeout_seconds}s"
+    )
 
 
 @dataclass
@@ -71,10 +97,16 @@ def registration_workflow(
                 cleanup_errors, response, 401, "verify Client session revocation"
             )
 
-        if workflow.user_id is not None:
-            response = api.delete(f"/api/v1/users/{workflow.user_id}")
+        if workflow.user_id is not None and workflow.admin_headers:
+            response = api.delete(
+                f"/api/v1/users/{workflow.user_id}",
+                headers=workflow.admin_headers,
+            )
             _record_status(cleanup_errors, response, 204, "delete test Client")
-            response = api.get(f"/api/v1/users/{workflow.user_id}")
+            response = api.get(
+                f"/api/v1/users/{workflow.user_id}",
+                headers=workflow.admin_headers,
+            )
             _record_status(cleanup_errors, response, 404, "verify Client cleanup")
 
         if workflow.event_id is not None and workflow.admin_headers:
@@ -156,7 +188,12 @@ def test_client_can_register_for_an_event(registration_workflow: RegistrationWor
     registration_workflow.user_id = client["id"]
     assert client["role"] == "client"
     assert "password" not in client
-    client_state = api.get(f"/api/v1/users/{client['id']}")
+    # A client record is readable by an administrator or by its owner, and by
+    # nobody else -- not even anonymously.
+    assert api.get(f"/api/v1/users/{client['id']}").status == 401
+    client_state = api.get(
+        f"/api/v1/users/{client['id']}", headers=registration_workflow.admin_headers
+    )
     assert client_state.status == 200, client_state.text()
     assert client_state.json() == client
 
@@ -186,6 +223,11 @@ def test_client_can_register_for_an_event(registration_workflow: RegistrationWor
     assert create_response.status == 201, create_response.text()
     registration = create_response.json()
     registration_workflow.registration_id = registration["id"]
+
+    # The one assertion that proves replication works in containers: the seat
+    # count lives in the events service, the registration row lives in the
+    # registrations service, and nothing but a message connects them.
+    _available_seats_becomes(api, registration_workflow.event_id, 0)
     expected_registration = {
         "id": registration["id"],
         "date": registration_payload["date"],

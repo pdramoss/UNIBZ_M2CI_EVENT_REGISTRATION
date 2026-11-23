@@ -222,6 +222,15 @@ __marimo__/
 .streamlit/secrets.toml
 
 # IA
-CLAUDE.md
-graphify-out/
 
+# FOLDERS IA
+graphify-out/
+.claude/
+.archify/
+docs/
+
+# FILES IA
+CLAUDE.md
+testing-strategy.md
+usability-evaluation.md
+skills-lock.json

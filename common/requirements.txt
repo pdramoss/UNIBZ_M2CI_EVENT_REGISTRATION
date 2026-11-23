@@ -1,0 +1,8 @@
+# Runtime dependencies shared by the three backend services. Pinned here once so
+# the services cannot drift apart on a framework version while they share one
+# database schema.
+fastapi>=0.115,<1.0
+uvicorn>=0.30,<1.0
+# The message transport. Every backend image needs it: each service both
+# publishes its own outbox and consumes the replicas it keeps.
+pika>=1.3,<2.0

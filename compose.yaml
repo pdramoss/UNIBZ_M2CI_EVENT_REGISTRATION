@@ -1,25 +1,167 @@
 services:
-  app:
+  # The backend is three independently built services, each with its own folder,
+  # Dockerfile, image and database, and each serving its own slice of /api/v1 and
+  # nothing else, so the gateway can route a request by its path alone.
+  #
+  # Each one owns a volume of its own. What a service needs from another arrives
+  # over RabbitMQ and is stored locally as a read-only replica, which is how the
+  # old rule survives the split: no service ever calls another. Every build uses
+  # the repository root as its context so it can reach common/, but each image
+  # copies only common/ and its own service folder.
+  rabbitmq:
+    # The plain -management tag, not -alpine: the Alpine variants were
+    # discontinued by the official image and that tag no longer resolves.
+    image: rabbitmq:4-management
+    container_name: event-registration-rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-guest}
+    # No published port. Like the backend services, it is reachable only from
+    # inside the Compose network; the management plugin is there for `docker
+    # exec`, not for a browser on the host.
+    expose:
+      - "5672"
+      - "15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  accounts:
+    <<: &backend_service
+      working_dir: /workspace
+      # A consumer that cannot apply a message ends its process on purpose, so
+      # that a service never quietly serves replicas which stopped advancing.
+      # That strategy needs something to restart the container; without a policy
+      # here, Compose defaults to "no" and the service would stay down for good.
+      restart: unless-stopped
+      expose:
+        - "8000"
+      depends_on:
+        rabbitmq:
+          condition: service_healthy
     build:
       context: .
-      dockerfile: Dockerfile
-    image: ${DOCKERHUB_USERNAME:-local}/unibz-m2ci-event-registration:${IMAGE_TAG:-latest}
-    container_name: event-registration-api
-    working_dir: /workspace
+      dockerfile: services/accounts/Dockerfile
+    image: ${DOCKERHUB_USERNAME:-local}/unibz-m2ci-accounts:${IMAGE_TAG:-latest}
+    container_name: event-registration-accounts
+    # A YAML merge key does not deep-merge a mapping, so a service that declares
+    # `environment` replaces the anchor's entirely. Every one therefore names
+    # BROKER_URL for itself.
     environment:
-      DATABASE_PATH: /data/event_registration.sqlite3
+      DATABASE_PATH: /data/accounts.sqlite3
+      BROKER_URL: ${BROKER_URL:-amqp://guest:guest@rabbitmq:5672/}
+      # Only the login handler reads these, and login belongs to this service.
       ADMIN_USERNAME: ${ADMIN_USERNAME:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
-    ports:
-      - "127.0.0.1:8000:8000"
     volumes:
-      - event_registration_data:/data
+      - accounts_data:/data
     healthcheck:
       test:
         - CMD
         - python
         - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/openapi.json', timeout=2)"
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/docs/accounts/openapi.json', timeout=2)"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  events:
+    <<: *backend_service
+    build:
+      context: .
+      dockerfile: services/events/Dockerfile
+    image: ${DOCKERHUB_USERNAME:-local}/unibz-m2ci-events:${IMAGE_TAG:-latest}
+    container_name: event-registration-events
+    environment:
+      DATABASE_PATH: /data/events.sqlite3
+      BROKER_URL: ${BROKER_URL:-amqp://guest:guest@rabbitmq:5672/}
+    volumes:
+      - events_data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/docs/events/openapi.json', timeout=2)"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  registrations:
+    <<: *backend_service
+    build:
+      context: .
+      dockerfile: services/registrations/Dockerfile
+    image: ${DOCKERHUB_USERNAME:-local}/unibz-m2ci-registrations:${IMAGE_TAG:-latest}
+    container_name: event-registration-registrations
+    environment:
+      DATABASE_PATH: /data/registrations.sqlite3
+      BROKER_URL: ${BROKER_URL:-amqp://guest:guest@rabbitmq:5672/}
+    volumes:
+      - registrations_data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/docs/registrations/openapi.json', timeout=2)"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  # The gateway is built like the rest, from its own folder: the routing
+  # configuration is baked into its image rather than bind-mounted, so the
+  # container carries its whole configuration and can run on a host that has no
+  # copy of this repository. Its build context is ./gateway alone, because unlike
+  # a backend service it needs nothing from common/.
+  gateway:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    image: ${DOCKERHUB_USERNAME:-local}/unibz-m2ci-gateway:${IMAGE_TAG:-latest}
+    container_name: event-registration-gateway
+    environment:
+      GATEWAY_ACCOUNTS_UPSTREAM: accounts:8000
+      GATEWAY_EVENTS_UPSTREAM: events:8000
+      GATEWAY_REGISTRATIONS_UPSTREAM: registrations:8000
+      GATEWAY_WEB_UPSTREAM: web:5000
+      GATEWAY_TIMEOUT: ${GATEWAY_TIMEOUT:-15s}
+      # Restrict envsubst to GATEWAY_* so nginx's own $variables are preserved.
+      NGINX_ENVSUBST_FILTER: GATEWAY_
+    ports:
+      - "127.0.0.1:9000:9000"
+    depends_on:
+      accounts:
+        condition: service_healthy
+      events:
+        condition: service_healthy
+      registrations:
+        condition: service_healthy
+      # The gateway resolves its targets per request, so it does not need these
+      # containers to exist at startup; the ordering is here so it only starts
+      # accepting traffic once the backends are healthy. service_started, not
+      # service_healthy, for web: web reaches the backend through this gateway,
+      # so waiting for the interface to be healthy here would be a cycle.
+      web:
+        condition: service_started
+    healthcheck:
+      # The nginx alpine image has no curl; busybox wget is present.
+      test:
+        - CMD
+        - wget
+        - --quiet
+        - --tries=1
+        - --spider
+        - http://127.0.0.1:9000/health
       interval: 5s
       timeout: 3s
       retries: 12
@@ -28,20 +170,58 @@ services:
   web:
     build:
       context: .
-      dockerfile: Dockerfile
-    image: ${DOCKERHUB_USERNAME:-local}/unibz-m2ci-event-registration:${IMAGE_TAG:-latest}
+      dockerfile: web/Dockerfile
+    image: ${DOCKERHUB_USERNAME:-local}/unibz-m2ci-web:${IMAGE_TAG:-latest}
     container_name: event-registration-web
     working_dir: /workspace
-    command: ["waitress-serve", "--listen=0.0.0.0:5000", "web.app:app"]
     environment:
-      API_BASE_URL: http://app:8000
+      # The one URL the interface knows. It never addresses the API directly, and
+      # it is told nothing about the split or about the broker.
+      GATEWAY_URL: http://gateway:9000
       WEB_SECRET_KEY: ${WEB_SECRET_KEY:-}
       WEB_COOKIE_SECURE: ${WEB_COOKIE_SECURE:-false}
-    ports:
-      - "127.0.0.1:5000:5000"
+    # No published port: the interface is reached through the gateway on 9000.
+    expose:
+      - "5000"
     depends_on:
-      app:
+      accounts:
+        condition: service_healthy
+      events:
+        condition: service_healthy
+      registrations:
         condition: service_healthy
 
+  # Splits an existing shared database into the three above. Under a profile, so
+  # an ordinary `docker compose up` never starts it:
+  #
+  #     docker compose --profile migrate run --rm migrate --dry-run
+  #     docker compose --profile migrate run --rm migrate
+  #
+  # It is the only container that mounts more than one service's volume, and the
+  # only image that holds all three schemas. Idempotent, so a repeat run is
+  # safe. Run it with the services stopped: they open their own files on start.
+  migrate:
+    profiles:
+      - migrate
+    build:
+      context: .
+      dockerfile: scripts/Dockerfile
+    image: ${DOCKERHUB_USERNAME:-local}/unibz-m2ci-migrate:${IMAGE_TAG:-latest}
+    container_name: event-registration-migrate
+    working_dir: /workspace
+    volumes:
+      # The old shared volume, read-only: the migration never writes to the
+      # database it is reading, so a failed run leaves the original intact.
+      - event_registration_data:/legacy:ro
+      - accounts_data:/data/accounts
+      - events_data:/data/events
+      - registrations_data:/data/registrations
+
 volumes:
+  accounts_data:
+  events_data:
+  registrations_data:
+  rabbitmq_data:
+  # The volume the single shared database lived on. Kept declared so the
+  # migration can read it; nothing writes to it any more.
   event_registration_data:
