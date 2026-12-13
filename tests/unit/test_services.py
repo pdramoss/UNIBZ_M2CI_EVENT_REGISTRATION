@@ -147,7 +147,7 @@ def test_a_session_from_accounts_is_honoured_by_the_other_services(services):
     # its capacity, entirely through the shared database.
     booked = registrations.post(
         "/api/v1/registrations",
-        json={"date": "2026-12-01", "event_id": event_id},
+        json={"event_id": event_id},
         headers=client_headers,
     )
     assert booked.status_code == 201, booked.text

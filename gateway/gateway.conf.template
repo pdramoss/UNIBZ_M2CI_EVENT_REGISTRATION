@@ -7,6 +7,7 @@
 #   /api/v1/events                                  -> the events service
 #   /api/v1/registrations                           -> the registrations service
 #   /docs/<service>                                 -> that service's own Swagger page
+#   /jaeger/                                        -> the tracing UI, when it is running
 #   everything else                                 -> the Flask web interface
 #
 # Transparent by contract on every proxied path: it must never inspect, validate
@@ -18,9 +19,28 @@
 # /etc/nginx/templates/*.template. NGINX_ENVSUBST_FILTER restricts substitution to
 # GATEWAY_* so nginx's own runtime variables ($status, $request_id, ...) survive.
 
+# A request's identity, carried through every hop so one failure can be followed
+# across the services' logs without tracing switched on.
+#
+# An inbound X-Request-ID is *kept* rather than replaced, and that is the whole
+# point: a browser request for a page takes two trips through this gateway --
+# browser -> gateway -> web -> gateway -> service -- because the interface calls
+# the API back through here. Minting a fresh id on the inner hop would split the
+# one request a user is complaining about into two unrelated ids, exactly where
+# correlation is needed most.
+#
+# Trusting a client-supplied value is safe only because this is a log key and
+# nothing else: it grants no authority, and the regex bounds it to characters
+# that cannot forge a field in the log line. Anything else is ignored and nginx
+# mints its own $request_id.
+map $http_x_request_id $request_identifier {
+    default                      $request_id;
+    "~^[0-9A-Za-z][0-9A-Za-z._-]{7,63}$" $http_x_request_id;
+}
+
 # $upstream_addr names the container that answered, so the access log shows the
 # fan-out across the backend services.
-log_format gateway '$request_id $request_method $uri -> $status $upstream_addr in $request_time s';
+log_format gateway '$request_identifier $request_method $uri -> $status $upstream_addr in $request_time s';
 
 server {
     listen 9000;
@@ -28,6 +48,11 @@ server {
 
     access_log /dev/stdout gateway;
     error_log /dev/stderr warn;
+
+    # Returned to the client on every answer, the gateway's own error pages
+    # included -- hence "always", since a 502 is precisely the response whose id
+    # someone needs in order to report it.
+    add_header X-Request-ID $request_identifier always;
 
     # Docker's embedded DNS, and the reason each target below is named through a
     # variable instead of an "upstream" block: such a block resolves its server
@@ -43,6 +68,11 @@ server {
     set $events_service ${GATEWAY_EVENTS_UPSTREAM};
     set $registrations_service ${GATEWAY_REGISTRATIONS_UPSTREAM};
     set $web_interface ${GATEWAY_WEB_UPSTREAM};
+    # Named even when the tracing profile is not running. Per-request
+    # resolution is what makes that safe: nginx never looks this name up until
+    # a request asks for /jaeger, so a missing container is a 502 on that one
+    # path rather than a configuration that will not load.
+    set $tracing_ui ${GATEWAY_JAEGER_UPSTREAM};
 
     # Declared once here and inherited by every location below, so a routing rule
     # is one proxy_pass line and the proxy behaviour cannot drift between them.
@@ -56,6 +86,7 @@ server {
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Request-ID $request_identifier;
     proxy_redirect off;
 
     proxy_connect_timeout ${GATEWAY_TIMEOUT};
@@ -100,6 +131,39 @@ server {
         return 404 '{"detail":"No service owns this path."}';
     }
 
+    # --- tracing --------------------------------------------------------------
+    # Routed here rather than published on its own port, so the gateway stays
+    # the application's only published port.
+    #
+    # This is the one rule in the file that rewrites a path, and it has to. The
+    # tracing UI serves itself from the root: it answers any unknown path with
+    # its single-page document, so a forwarded /jaeger/... prefix comes back as
+    # that document instead of the asset or the API response that was asked
+    # for -- with a 200, which makes it look like it worked. So the prefix is
+    # stripped here and the UI sees the root it expects.
+    #
+    # The rewrite is what does the stripping, rather than a URI on proxy_pass:
+    # with a variable upstream, a URI there is passed through as it stands
+    # rather than replacing the matched prefix, so every request would arrive
+    # as "/".
+    #
+    # The exact-match redirect is not optional either. The page works out its
+    # own base href from the URL it was loaded from, and at /jaeger it reads
+    # that as the root and then asks for /static/... , which belongs to the
+    # interface. The trailing slash is what makes it ask for /jaeger/static/...
+    location = /jaeger {
+        return 302 /jaeger/;
+    }
+
+    location /jaeger/ {
+        rewrite ^/jaeger/(.*)$ /$1 break;
+        proxy_pass http://$tracing_ui;
+        # Its own error page: without one this inherits the server-level
+        # @api_unreachable and answers a browser with the API's JSON, which is
+        # the wrong thing when the profile is simply not running.
+        error_page 502 503 504 = @tracing_unavailable;
+    }
+
     location / {
         proxy_pass http://$web_interface;
         # A browser is asking for a page here, so answer with a page, not JSON.
@@ -116,8 +180,16 @@ server {
         return 504 '{"detail":"The API did not respond in time."}';
     }
 
-    location @web_unavailable {
+    location @tracing_unavailable {
         default_type text/html;
-        return 503 '<!doctype html><title>Unavailable</title><h1>The web interface is unavailable</h1><p>Try again in a moment.</p>';
+        return 503 '<!doctype html><title>Tracing is not running</title><h1>Tracing is not running</h1><p>Start it with <code>docker compose --profile tracing up -d</code>.</p>';
+    }
+
+    location @web_unavailable {
+        # The one error page the interface cannot render for itself, since it is
+        # the thing that is down -- so this is where the id has to be printed
+        # rather than only sent as a header.
+        default_type text/html;
+        return 503 '<!doctype html><title>Unavailable</title><h1>The web interface is unavailable</h1><p>Try again in a moment.</p><p>Reference <code>$request_identifier</code> &mdash; quote this if you report the problem.</p>';
     }
 }

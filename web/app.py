@@ -13,6 +13,7 @@ from flask import (
     abort,
     current_app,
     flash,
+    has_request_context,
     redirect,
     render_template,
     request,
@@ -21,6 +22,8 @@ from flask import (
 )
 from flask_session import Session
 from flask_wtf.csrf import CSRFProtect
+
+from web.tracing import instrument as instrument_tracing
 
 csrf = CSRFProtect()
 
@@ -57,11 +60,29 @@ RESOURCE_LABELS = {
 DETAIL_FIELD_LABELS = {
     "capacity": "Maximum capacity",
     "available_seats": "Available seats",
+    "over_subscribed_by": "Registrations over capacity",
 }
 
 
 # Shown when the API gives us no message of its own, or only a structural one.
 # Anything the API does say is kept verbatim, because it is already localized.
+#: How long to wait for the API, in seconds.
+#:
+#: Deliberately *shorter* than the gateway's GATEWAY_TIMEOUT (15s), because this
+#: request is wrapped by one: a browser reaches the gateway, which proxies to
+#: this interface, which calls back through the same gateway. With equal budgets
+#: all three hops expire together and whichever wins is a race -- usually the
+#: outer gateway, which answers with its own generic "the web interface is
+#: unavailable" page even though the interface was fine and only the back end
+#: was slow. Giving up first means this interface renders the accurate "took
+#: too long" page while its caller is still waiting to receive it.
+#:
+#: The CLI is the opposite case and correctly waits *longer* (20s): nothing
+#: wraps it, so outlasting the gateway is what lets it receive the gateway's own
+#: 504 rather than inventing a timeout of its own.
+API_TIMEOUT_SECONDS = 10
+
+
 STATUS_MESSAGES = {
     400: "The request could not be processed. Check the values and try again.",
     401: "Your session has expired. Log in again to continue.",
@@ -86,12 +107,13 @@ def _sentence(text: str) -> str:
 
 
 def _field_errors_from_detail(detail: object) -> dict[str, str]:
-    """Turn a FastAPI 422 detail list into {field name: readable message}.
+    """Turn a 422 error list into {field name: readable message}.
 
     The API answers an invalid payload with a list of
-    ``{"loc": ["body", "email"], "msg": ..., "type": ...}`` entries. Rendering
-    that list as JSON tells the user nothing, so each entry is attached to the
-    field it belongs to instead.
+    ``{"loc": ["body", "email"], "msg": ..., "type": ...}`` entries under
+    ``errors``, beside a localized sentence in ``detail``. Rendering that list
+    as JSON tells the user nothing, so each entry is attached to the field it
+    belongs to instead.
     """
     if not isinstance(detail, list):
         return {}
@@ -121,11 +143,16 @@ class APIClientError(RuntimeError):
 
 class APIClient:
     def __init__(
-        self, base_url: str, token: str | None = None, accept_language: str = ""
+        self,
+        base_url: str,
+        token: str | None = None,
+        accept_language: str = "",
+        request_id: str = "",
     ):
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.accept_language = accept_language
+        self.request_id = request_id
 
     def request(
         self, method: str, path: str, payload: Mapping[str, object] | None = None
@@ -133,6 +160,12 @@ class APIClient:
         headers = {"Accept": "application/json"}
         if self.accept_language:
             headers["Accept-Language"] = self.accept_language
+        if self.request_id:
+            # Forwarded, never minted here. A page request passes through the
+            # gateway twice -- browser -> gateway -> web -> gateway -> service --
+            # and carrying the inbound id on this second hop is what keeps the
+            # whole thing one identifier in the logs instead of two.
+            headers["X-Request-ID"] = self.request_id
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
 
@@ -148,10 +181,11 @@ class APIClient:
             method=method,
         )
         try:
-            with urlopen(api_request, timeout=15) as response:
+            with urlopen(api_request, timeout=API_TIMEOUT_SECONDS) as response:
                 response_body = response.read()
         except HTTPError as error:
             error_body = error.read()
+            error_data: object = None
             try:
                 error_data = json.loads(error_body)
             except (json.JSONDecodeError, UnicodeDecodeError):
@@ -162,7 +196,13 @@ class APIClient:
                     if isinstance(error_data, dict)
                     else error_data
                 )
-            field_errors = _field_errors_from_detail(detail)
+            # Per-field messages used to arrive in "detail" itself, as a list.
+            # The API now keeps "detail" a localized sentence and puts the list
+            # under "errors"; the old position is still read so a response from
+            # an older service is not silently stripped of its field errors.
+            field_errors = _field_errors_from_detail(
+                error_data.get("errors") if isinstance(error_data, dict) else None
+            ) or _field_errors_from_detail(detail)
             if isinstance(detail, str) and detail.strip():
                 # The API already localized this message for the request's
                 # Accept-Language, so it is shown exactly as it arrived.
@@ -172,7 +212,18 @@ class APIClient:
             raise APIClientError(
                 message, error.code, field_errors=field_errors
             ) from error
-        except URLError:
+        except TimeoutError:
+            # A read timeout: the API accepted the connection and then stalled.
+            # urlopen raises this bare, and TimeoutError is not a URLError, so
+            # it would otherwise escape this method entirely and leave the route
+            # to raise -- a slow back end showing up as a crash rather than as
+            # the interface's own "took too long" page.
+            raise APIClientError(STATUS_MESSAGES[504], 504) from None
+        except URLError as error:
+            # A connect timeout arrives wrapped, so it has to be unwrapped to be
+            # told apart from an outright refusal.
+            if isinstance(error.reason, TimeoutError):
+                raise APIClientError(STATUS_MESSAGES[504], 504) from None
             raise APIClientError(STATUS_MESSAGES[502], 502) from None
 
         if not response_body:
@@ -205,10 +256,34 @@ def create_app(test_config: Mapping[str, object] | None = None) -> Flask:
         app.config.update(test_config)
     Session(app)
     csrf.init_app(app)
+    # A no-op unless OTEL_EXPORTER_OTLP_ENDPOINT is set. It also instruments
+    # urllib, which is what makes APIClient's calls to the gateway continue
+    # the trace of the page that triggered them.
+    instrument_tracing(app)
 
     @app.context_processor
     def inject_template_defaults():
-        return {"resource_label": _resource_label, "field_errors": {}}
+        """Values every template may use, including the error pages.
+
+        ``request_id`` is the gateway's, read from the header rather than minted
+        here -- the interface must never invent one, or the id on the page would
+        not be the id in anyone's log. It is empty when the interface is reached
+        without the gateway, and the error page then shows nothing rather than a
+        reference nobody can look up.
+
+        Guarded with ``has_request_context`` because a context processor also
+        runs for a template rendered outside a request, where touching
+        ``request`` would raise.
+        """
+        return {
+            "resource_label": _resource_label,
+            "field_errors": {},
+            "request_id": (
+                request.headers.get("X-Request-ID", "")
+                if has_request_context()
+                else ""
+            ),
+        }
 
     @app.errorhandler(404)
     def page_not_found(_error):
@@ -247,6 +322,7 @@ def create_app(test_config: Mapping[str, object] | None = None) -> Flask:
             result = APIClient(
                 current_app.config["GATEWAY_URL"],
                 accept_language=request.headers.get("Accept-Language", ""),
+                request_id=request.headers.get("X-Request-ID", ""),
             ).request(
                 "POST",
                 "/api/v1/auth/login",
@@ -284,6 +360,7 @@ def create_app(test_config: Mapping[str, object] | None = None) -> Flask:
                     current_app.config["GATEWAY_URL"],
                     token=token,
                     accept_language=request.headers.get("Accept-Language", ""),
+                    request_id=request.headers.get("X-Request-ID", ""),
                 ).request("POST", "/api/v1/auth/logout")
             except APIClientError as error:
                 error_message = str(error)
@@ -332,8 +409,8 @@ def create_app(test_config: Mapping[str, object] | None = None) -> Flask:
             limit=limit,
             offset=offset,
             previous_offset=max(0, offset - limit),
-            can_create=_can_write_resource(resource),
-            can_modify=_can_write_resource(resource),
+            can_create=_may(resource, "create"),
+            can_modify=_may(resource, "update"),
         )
 
     @app.get("/<resource>/new")
@@ -398,7 +475,7 @@ def create_app(test_config: Mapping[str, object] | None = None) -> Flask:
             resource=resource,
             record=record,
             field_labels=DETAIL_FIELD_LABELS,
-            can_modify=_can_write_resource(resource),
+            can_modify=_may(resource, "update"),
         )
 
     @app.route("/<resource>/<int:record_id>/edit", methods=["GET", "POST"])
@@ -431,7 +508,7 @@ def create_app(test_config: Mapping[str, object] | None = None) -> Flask:
 
         payload = _form_payload(resource, editing=True)
         try:
-            _api_request(
+            updated = _api_request(
                 "PATCH", f"/api/v1/{resource}/{record_id}", payload
             )
         except APIClientError as error:
@@ -445,6 +522,7 @@ def create_app(test_config: Mapping[str, object] | None = None) -> Flask:
                 status_code=error.status_code,
             )
         flash(f"{_resource_label(resource)} updated.", "success")
+        _warn_if_over_subscribed(updated)
         return redirect(
             url_for("record_detail", resource=resource, record_id=record_id)
         )
@@ -606,6 +684,7 @@ def _api_request(
         current_app.config["GATEWAY_URL"],
         token=token,
         accept_language=request.headers.get("Accept-Language", ""),
+        request_id=request.headers.get("X-Request-ID", ""),
     )
     try:
         return client.request(method, path, payload)
@@ -667,26 +746,83 @@ def _require_role(required_role: str):
     return None
 
 
-def _require_role_for_resource(resource: str, operation: str):
-    required_role = None
-    if resource == "events" and operation in {"create", "update", "delete"}:
-        required_role = "administrator"
-    elif resource == "registrations":
-        required_role = "client"
-    elif resource == "users" and operation != "create":
+#: Which role each (resource, operation) needs, as one table rather than two.
+#: An operation absent from a resource's entry needs no particular role: reading
+#: the catalogue is open to anyone, and "users"/"create" is the signup form.
+#:
+#: This replaced a pair of helpers that each restated the policy in a different
+#: shape -- one answering "may this request proceed", the other "should the
+#: button be drawn" -- and had already drifted apart over "users"/"create",
+#: which one treated as open and the other as administrator-only. The drift was
+#: invisible only because the users list is itself administrator-only, so a
+#: client never reached the second question.
+#:
+#: These checks shape the interface; they are not the authority. Every one of
+#: them is enforced again by the API, which is what actually guards the data.
+RESOURCE_ROLES: dict[str, dict[str, str]] = {
+    "users": {
         # A client manages its own account at /profile; the directory of client
-        # records is personal data and belongs to administrators. "create" stays
-        # open because it is the signup form.
-        required_role = "administrator"
+        # records is personal data and belongs to administrators.
+        "list": "administrator",
+        "get": "administrator",
+        "update": "administrator",
+        "delete": "administrator",
+    },
+    "events": {
+        "create": "administrator",
+        "update": "administrator",
+        "delete": "administrator",
+    },
+    "registrations": {
+        "list": "client",
+        "get": "client",
+        "create": "client",
+        "update": "client",
+        "delete": "client",
+    },
+}
+
+
+def _warn_if_over_subscribed(record: object) -> None:
+    """Say so when a capacity change left more registrations than seats.
+
+    Lowering capacity below the number already registered is accepted and
+    nobody is evicted, so without this the administrator sees only "Event
+    updated." and no sign that the event is now over its limit. The API
+    reports the size of the overshoot because available_seats floors at 0.
+
+    Advisory, like the number behind it: the count is replicated and can lag, so
+    this warns and never blocks. Silent when the API says nothing, which is what
+    a response from an older service looks like.
+    """
+    if not isinstance(record, dict):
+        return
+    over = record.get("over_subscribed_by")
+    if not isinstance(over, int) or over <= 0:
+        return
+    flash(
+        f"This event now has {over} registration{'s' if over > 1 else ''} more "
+        "than its capacity. Nobody was removed: existing registrations are kept "
+        "and no new ones are accepted until the count falls below the limit.",
+        "warning",
+    )
+
+
+def _required_role(resource: str, operation: str) -> str | None:
+    return RESOURCE_ROLES.get(resource, {}).get(operation)
+
+
+def _require_role_for_resource(resource: str, operation: str):
+    required_role = _required_role(resource, operation)
     if required_role:
         return _require_role(required_role)
     return None
 
 
-def _can_write_resource(resource: str) -> bool:
-    if resource in {"users", "events"}:
-        return session.get("role") == "administrator"
-    return resource == "registrations" and session.get("role") == "client"
+def _may(resource: str, operation: str) -> bool:
+    """Whether the signed-in role could perform this, for drawing controls."""
+    required_role = _required_role(resource, operation)
+    return required_role is None or session.get("role") == required_role
 
 
 def _pagination_values() -> tuple[int, int]:
@@ -710,10 +846,11 @@ def _form_payload(resource: str, editing: bool) -> dict[str, object]:
         if editing and name == "password" and not value:
             continue
         payload[name] = value
-    if resource == "registrations" and payload.get("event_id"):
-        event_date = _event_date(payload["event_id"])
-        if event_date:
-            payload["date"] = event_date
+    if resource == "registrations":
+        # The date is shown read-only beside the event picker, but it is the
+        # event's, and the API derives it from the event itself. Sending it back
+        # would be rejected: the registration models forbid unknown fields.
+        payload.pop("date", None)
     return payload
 
 
@@ -744,18 +881,6 @@ def _event_options() -> list[tuple[str, str, str]]:
         for event in events
         if isinstance(event, dict) and isinstance(event.get("id"), int)
     ]
-
-
-def _event_date(event_id: object) -> str | None:
-    try:
-        event = _api_request(
-            "GET", f"/api/v1/events/{int(str(event_id))}", authenticated=False
-        )
-    except (APIClientError, ValueError):
-        return None
-    if isinstance(event, dict) and isinstance(event.get("date"), str):
-        return event["date"]
-    return None
 
 
 def _render_form(

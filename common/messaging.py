@@ -28,6 +28,11 @@ from datetime import datetime, timezone
 from typing import Protocol, TypeVar
 
 from common.database import connect
+from common.tracing import (
+    continue_trace,
+    inject_trace_context,
+    producer_span,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,9 +62,86 @@ class BrokerUnavailable(Exception):
     """
 
 
+#: The outbox table, identical in every service: one table definition, because
+#: every service publishes the same way and ``migrate_outbox`` below already
+#: assumes the shape is the same everywhere. Each service's ``schema.py``
+#: interpolates this into its own SCHEMA, so it still chooses to have an outbox
+#: -- database-per-service is about separate files, not about retyping the DDL.
+#:
+#: Adding a column here means adding an idempotent step to ``migrate_outbox``
+#: too, or an existing database will not gain it.
+OUTBOX_SCHEMA = """CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id TEXT NOT NULL UNIQUE,
+    type TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    sent_at TEXT,
+    -- The trace the change was made in, as a W3C traceparent, so the consumer
+    -- that eventually applies this message can continue that trace instead of
+    -- starting one of its own. It has to live in the row rather than in a
+    -- message header: the drainer publishes long after the request's span
+    -- ended. NULL whenever tracing is off, which is the default.
+    traceparent TEXT
+);
+
+CREATE INDEX IF NOT EXISTS outbox_unsent ON outbox (sent_at, id);
+
+-- Numbering reads MAX(version) for one aggregate on every publish, so without
+-- this it full-scans a table that only ever grows. UNIQUE is the guard: a
+-- duplicate (aggregate_id, version) means two writers numbered outside the
+-- write lock, and failing the request is far better than a replica that
+-- silently disagrees with its owner.
+CREATE UNIQUE INDEX IF NOT EXISTS outbox_aggregate
+    ON outbox (aggregate_id, version);
+"""
+
+
 #: What counts as "the broker is down" rather than "this message is broken".
 #: Only these are absorbed by the drainer; anything else propagates.
 TRANSPORT_ERRORS = (BrokerUnavailable, ConnectionError, OSError, TimeoutError)
+
+
+# --- The message vocabulary -------------------------------------------------
+#
+# A message type is the only thing binding a publisher to a consumer in another
+# service: nothing else crosses the boundary, since no service may read another's
+# database or call it over HTTP. Those names used to be bare string literals
+# retyped at each end -- `type="EventChanged"` in services/events/routes.py and
+# ("EventCreated", "EventChanged") in services/registrations/consumers.py, with
+# only spelling holding them together.
+#
+# Renaming one end then failed nothing structural: the break showed up in the
+# *producer's* test file, and only because the per-service suites drive all three
+# services through one facade. Naming them here makes the link an import, so a
+# typo is an ImportError at startup rather than a message nobody consumes.
+#
+# This is vocabulary, not a schema: the payload a type carries is still each
+# service's own business, as is which types it publishes or subscribes to.
+SESSION_ISSUED = "SessionIssued"
+SESSION_REVOKED = "SessionRevoked"
+USER_DELETED = "UserDeleted"
+EVENT_CREATED = "EventCreated"
+EVENT_CHANGED = "EventChanged"
+EVENT_DELETED = "EventDeleted"
+REGISTRATION_CREATED = "RegistrationCreated"
+REGISTRATION_DELETED = "RegistrationDeleted"
+
+#: Every type the application publishes, for the test that holds the two ends
+#: together. A type here with no publisher, or none with no consumer, is a
+#: message that either never arrives or never leaves.
+MESSAGE_TYPES = (
+    SESSION_ISSUED,
+    SESSION_REVOKED,
+    USER_DELETED,
+    EVENT_CREATED,
+    EVENT_CHANGED,
+    EVENT_DELETED,
+    REGISTRATION_CREATED,
+    REGISTRATION_DELETED,
+)
 
 
 class Broker(Protocol):
@@ -129,6 +211,10 @@ def make_envelope(
         "version": version,
         "occurred_at": datetime.now(timezone.utc).isoformat(),
         "payload": payload,
+        # Captured here, while the request that caused the change is still the
+        # current span. By the time the drainer publishes this message that
+        # span has ended, so this is the only chance to record it.
+        "traceparent": inject_trace_context(),
     }
 
 
@@ -137,8 +223,9 @@ def write_envelope(connection: sqlite3.Connection, envelope: dict) -> None:
     connection.execute(
         """
         INSERT INTO outbox
-            (message_id, type, aggregate_id, version, payload, occurred_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+            (message_id, type, aggregate_id, version, payload, occurred_at,
+             traceparent)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         (
             envelope["message_id"],
@@ -147,6 +234,7 @@ def write_envelope(connection: sqlite3.Connection, envelope: dict) -> None:
             envelope["version"],
             json.dumps(envelope["payload"]),
             envelope["occurred_at"],
+            envelope.get("traceparent"),
         ),
     )
 
@@ -159,7 +247,22 @@ def _envelope(row: sqlite3.Row) -> dict:
         "version": row["version"],
         "occurred_at": row["occurred_at"],
         "payload": json.loads(row["payload"]),
+        "traceparent": row["traceparent"],
     }
+
+
+def migrate_outbox(connection: sqlite3.Connection) -> None:
+    """Add the traceparent column to an outbox table that predates tracing.
+
+    Every service's outbox is the same table, and all of its SQL lives in this
+    module -- ``OUTBOX_SCHEMA`` creates it, this upgrades it -- so the two
+    cannot drift apart. Each service's own ``migrate`` calls this. Idempotent,
+    like every migration here: a database already carrying the column is left
+    alone.
+    """
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(outbox)")}
+    if columns and "traceparent" not in columns:
+        connection.execute("ALTER TABLE outbox ADD COLUMN traceparent TEXT")
 
 
 class InProcessBroker:
@@ -178,7 +281,10 @@ class InProcessBroker:
 
     def publish(self, envelope: dict) -> None:
         for handler in list(self._handlers.get(envelope["type"], ())):
-            handler(envelope)
+            with continue_trace(
+                envelope.get("traceparent"), f"apply {envelope['type']}"
+            ):
+                handler(envelope)
 
     def publish_and_await(
         self, envelope: dict, consumer_count: int, timeout_seconds: float
@@ -231,7 +337,7 @@ class OutboxDrainer:
             rows = connection.execute(
                 """
                 SELECT id, message_id, type, aggregate_id, version, payload,
-                       occurred_at
+                       occurred_at, traceparent
                 FROM outbox
                 WHERE sent_at IS NULL
                 ORDER BY id
@@ -452,7 +558,9 @@ class RabbitMQBroker:
     def publish(self, envelope: dict) -> None:
         import pika
 
-        with self._publish_lock:
+        with self._publish_lock, producer_span(
+            envelope.get("traceparent"), f"publish {envelope['type']}"
+        ):
             channel = self._channel()
             try:
                 channel.basic_publish(
@@ -484,7 +592,9 @@ class RabbitMQBroker:
 
         reply_queue = None
         try:
-            with self._publish_lock:
+            with self._publish_lock, producer_span(
+                envelope.get("traceparent"), f"publish {envelope['type']}"
+            ):
                 channel = self._channel()
                 reply = channel.queue_declare(queue="", exclusive=True)
                 reply_queue = reply.method.queue
@@ -573,8 +683,11 @@ class RabbitMQBroker:
         def on_message(ch, method, properties, body) -> None:
             envelope = json.loads(body.decode("utf-8"))
             try:
-                for handler in self._handlers.get(envelope["type"], ()):
-                    handler(envelope)
+                with continue_trace(
+                    envelope.get("traceparent"), f"apply {envelope['type']}"
+                ):
+                    for handler in self._handlers.get(envelope["type"], ()):
+                        handler(envelope)
             except Exception:
                 logger.exception(
                     "consumer %s failed to apply %s", queue_name, envelope["type"]

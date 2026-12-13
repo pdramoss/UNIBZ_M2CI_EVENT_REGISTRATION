@@ -5,6 +5,12 @@
   <p class="eyebrow">REQUEST COULD NOT BE COMPLETED · {{ status_code }}</p>
   <h1>Something needs attention.</h1>
   <p role="alert">{{ message }}</p>
+  {# The gateway's id for this request. Shown so it can be quoted in a report:
+     it is the one string that selects every hop's log line. Absent when the
+     interface is reached without the gateway, and then nothing is shown. #}
+  {% if request_id %}
+  <p class="reference">Reference <code>{{ request_id }}</code> — quote this if you report the problem.</p>
+  {% endif %}
   <a class="button secondary" href="{{ url_for('index') }}">Return home</a>
 </section>
 {% endblock %}

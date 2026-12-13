@@ -6,7 +6,11 @@ Registered from the lifespan, never reached from a route.
 from datetime import datetime, timezone
 
 from common.database import connect
-from common.messaging import Broker
+from common.messaging import (
+    REGISTRATION_CREATED,
+    REGISTRATION_DELETED,
+    Broker,
+)
 from common.replication import register_session_consumers
 
 
@@ -49,10 +53,10 @@ def register(broker: Broker, database_path: str, outbox=None) -> None:
     # events publishes nothing from a consumer, so it ignores the outbox.
     register_session_consumers(broker, database_path)
     broker.subscribe(
-        "RegistrationCreated",
+        REGISTRATION_CREATED,
         lambda envelope: _apply_count_delta(database_path, envelope, 1),
     )
     broker.subscribe(
-        "RegistrationDeleted",
+        REGISTRATION_DELETED,
         lambda envelope: _apply_count_delta(database_path, envelope, -1),
     )

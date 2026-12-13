@@ -5,3 +5,10 @@ Flask>=3.0,<4.0
 Flask-Session>=0.8,<1.0
 Flask-WTF>=1.2,<2.0
 waitress>=3.0,<4.0
+# Tracing, the interface's own copy. Nothing here comes from common/: the web
+# image copies only web/, so it carries its own SDK and its own instrumentation.
+# Opt-in at run time, and pinned for the same reasons as the backend's set.
+opentelemetry-sdk>=1.45,<1.46
+opentelemetry-exporter-otlp-proto-http>=1.45,<1.46
+opentelemetry-instrumentation-flask>=0.66b0,<0.67
+opentelemetry-instrumentation-urllib>=0.66b0,<0.67

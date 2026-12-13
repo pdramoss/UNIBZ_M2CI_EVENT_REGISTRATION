@@ -55,6 +55,12 @@ services:
     # BROKER_URL for itself.
     environment:
       DATABASE_PATH: /data/accounts.sqlite3
+      # Tracing is opt-in: empty means no provider is installed at all, so
+      # the default stack behaves exactly as it did before tracing existed.
+      # Set it with the tracing profile:
+      #   OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318 \
+      #     docker compose --profile tracing up -d
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       BROKER_URL: ${BROKER_URL:-amqp://guest:guest@rabbitmq:5672/}
       # Only the login handler reads these, and login belongs to this service.
       ADMIN_USERNAME: ${ADMIN_USERNAME:-}
@@ -81,6 +87,12 @@ services:
     container_name: event-registration-events
     environment:
       DATABASE_PATH: /data/events.sqlite3
+      # Tracing is opt-in: empty means no provider is installed at all, so
+      # the default stack behaves exactly as it did before tracing existed.
+      # Set it with the tracing profile:
+      #   OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318 \
+      #     docker compose --profile tracing up -d
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       BROKER_URL: ${BROKER_URL:-amqp://guest:guest@rabbitmq:5672/}
     volumes:
       - events_data:/data
@@ -104,6 +116,12 @@ services:
     container_name: event-registration-registrations
     environment:
       DATABASE_PATH: /data/registrations.sqlite3
+      # Tracing is opt-in: empty means no provider is installed at all, so
+      # the default stack behaves exactly as it did before tracing existed.
+      # Set it with the tracing profile:
+      #   OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318 \
+      #     docker compose --profile tracing up -d
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       BROKER_URL: ${BROKER_URL:-amqp://guest:guest@rabbitmq:5672/}
     volumes:
       - registrations_data:/data
@@ -134,6 +152,12 @@ services:
       GATEWAY_EVENTS_UPSTREAM: events:8000
       GATEWAY_REGISTRATIONS_UPSTREAM: registrations:8000
       GATEWAY_WEB_UPSTREAM: web:5000
+      # Set whether or not the tracing profile is running. The gateway resolves
+      # its targets per request, so naming a container that does not exist is
+      # harmless -- but leaving the variable unset would render a literal
+      # ${GATEWAY_JAEGER_UPSTREAM} into the configuration, which nginx accepts
+      # and then serves.
+      GATEWAY_JAEGER_UPSTREAM: ${GATEWAY_JAEGER_UPSTREAM:-jaeger:16686}
       GATEWAY_TIMEOUT: ${GATEWAY_TIMEOUT:-15s}
       # Restrict envsubst to GATEWAY_* so nginx's own $variables are preserved.
       NGINX_ENVSUBST_FILTER: GATEWAY_
@@ -180,6 +204,12 @@ services:
       GATEWAY_URL: http://gateway:9000
       WEB_SECRET_KEY: ${WEB_SECRET_KEY:-}
       WEB_COOKIE_SECURE: ${WEB_COOKIE_SECURE:-false}
+      # Tracing is opt-in: empty means no provider is installed at all, so
+      # the default stack behaves exactly as it did before tracing existed.
+      # Set it with the tracing profile:
+      #   OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318 \
+      #     docker compose --profile tracing up -d
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     # No published port: the interface is reached through the gateway on 9000.
     expose:
       - "5000"
@@ -190,6 +220,39 @@ services:
         condition: service_healthy
       registrations:
         condition: service_healthy
+
+  # Distributed tracing, under a profile so an ordinary `docker compose up`
+  # never starts it:
+  #
+  #     OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318 \
+  #       docker compose --profile tracing up -d
+  #
+  # Then open http://127.0.0.1:9000/jaeger -- through the gateway, because this
+  # publishes no port of its own either. All-in-one: collector, storage and UI
+  # in one container, with traces held in memory, which is right for a
+  # development aid and wrong for anything else.
+  jaeger:
+    profiles:
+      - tracing
+    image: jaegertracing/jaeger:2.23.0
+    container_name: event-registration-jaeger
+    restart: unless-stopped
+    # No base-path setting, deliberately. This UI reads its own prefix from
+    # window.location.pathname on each page load, so forwarding /jaeger
+    # unchanged is enough and its assets resolve under /jaeger/static/...
+    # (v1's QUERY_BASE_PATH does nothing here; v2 would need a mounted config
+    # file, and this version needs neither.)
+    expose:
+      # 4318 OTLP/HTTP, which the four application containers export to;
+      # 16686 the UI the gateway proxies to.
+      - "4318"
+      - "16686"
+    # No healthcheck: the image is distroless -- no shell, no wget, no curl --
+    # so the only runnable command is the jaeger binary itself, and its
+    # `version` exits 0 whether or not the collector ever bound a port. A
+    # healthcheck that cannot fail is worse than none, and nothing waits on
+    # this container: the exporters are fire-and-forget and the gateway
+    # resolves it per request.
 
   # Splits an existing shared database into the three above. Under a profile, so
   # an ordinary `docker compose up` never starts it:
@@ -216,6 +279,37 @@ services:
       - accounts_data:/data/accounts
       - events_data:/data/events
       - registrations_data:/data/registrations
+
+  # Re-publishes each owning service's present state so a replica that was wiped,
+  # restored from a backup, or belongs to a service that did not exist yet can
+  # rebuild itself. The messaging carries changes, not state, so without this a
+  # lost replica never catches up: the outbox publishes each row once and a topic
+  # exchange discards what no queue is bound to.
+  #
+  # Idempotent, and unlike `migrate` it is meant to run with the services UP --
+  # each drainer then publishes the new outbox rows within a tick. It writes only
+  # outbox rows, never a replica, so the ownership rule holds.
+  #
+  #     docker compose --profile replay run --rm replay --dry-run
+  #     docker compose --profile replay run --rm replay
+  #
+  # It does not replay the seat counter: that is built from deltas and would
+  # double-count. See scripts/replay_state.py.
+  replay:
+    profiles:
+      - replay
+    build:
+      context: .
+      dockerfile: scripts/Dockerfile
+    image: ${DOCKERHUB_USERNAME:-local}/unibz-m2ci-migrate:${IMAGE_TAG:-latest}
+    container_name: event-registration-replay
+    working_dir: /workspace
+    entrypoint: ["python", "-m", "scripts.replay_state"]
+    volumes:
+      # Only the two services that own replayable state, and read-write because
+      # a replay writes each one's own outbox.
+      - accounts_data:/data/accounts
+      - events_data:/data/events
 
 volumes:
   accounts_data:

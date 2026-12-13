@@ -30,4 +30,18 @@ class EventRead(APIModel):
     description: str
     capacity: int
     place: str
+    #: Seats still free, floored at 0.
     available_seats: int
+    #: How many registrations exceed the current capacity, floored at 0.
+    #:
+    #: Non-zero only after an administrator lowered capacity below the number
+    #: already registered, which is allowed: nobody is evicted and the overshoot
+    #: resolves by attrition. ``available_seats`` floors at 0, so the size of
+    #: that overshoot cannot be read from it -- hence this field. At most one of
+    #: the two is ever non-zero.
+    #:
+    #: Advisory, exactly like ``available_seats``, and for the same reason: both
+    #: come from a replicated counter that lags. It is there to warn an
+    #: administrator, never to enforce -- a guard built on this number is what
+    #: was removed from ``update_event``, because it could not be made sound.
+    over_subscribed_by: int

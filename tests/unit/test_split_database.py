@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from common.replication import SESSION_REPLICA_SERVICES
 from scripts.split_database import split_database
 
 LEGACY_SCHEMA = """
@@ -126,9 +127,9 @@ def test_split_seeds_the_replicas_consistently(legacy, tmp_path):
     destinations = _destinations(tmp_path)
     split_database(str(legacy), **destinations)
 
-    # Both session replicas carry every live session, including the bootstrap
+    # Every session replica carries every live session, including the bootstrap
     # administrator's, whose user_id is NULL.
-    for service in ("events", "registrations"):
+    for service in SESSION_REPLICA_SERVICES:
         sessions = _rows(
             destinations[service],
             "SELECT token_hash, user_id, revoked FROM session_replica ORDER BY token_hash",
@@ -236,3 +237,76 @@ def test_split_reads_a_database_left_in_wal_by_an_unclean_stop(tmp_path):
     assert _rows(destinations["events"], "SELECT name, capacity FROM events") == [
         ("Survivor", 5)
     ]
+
+
+def test_split_reads_a_cleanly_stopped_wal_database_from_a_read_only_directory(
+    tmp_path,
+):
+    """The case the migrate profile actually died on, and the docs called fixed.
+
+    A cleanly stopped deployment leaves one file whose persistent
+    ``journal_mode`` is still ``wal`` and no sidecars. To open it SQLite must
+    create ``-wal`` and ``-shm`` beside it, which the read-only legacy mount
+    forbids, so the run died with ``unable to open database file`` before
+    reading a row.
+
+    The read-only *mount* cannot be reproduced here, but its consequence can: a
+    directory the process may not write into. That is the part that broke.
+
+    Note which case this is. The crashed deployment -- see
+    ``test_split_reads_a_database_left_in_wal_by_an_unclean_stop`` -- was always
+    fine, because its ``-shm`` was still there for SQLite to reuse. The ordinary
+    tidy shutdown was the broken one.
+    """
+    import os
+    import stat
+
+    source_directory = tmp_path / "legacy"
+    source_directory.mkdir()
+    original = source_directory / "event_registration.sqlite3"
+
+    connection = sqlite3.connect(original)
+    connection.execute("PRAGMA journal_mode = WAL")
+    connection.executescript(LEGACY_SCHEMA)
+    connection.execute(
+        "INSERT INTO users (name, password_hash, email, age, username, role)"
+        " VALUES ('Alex', 'h', 'alex@example.com', 30, 'alex', 'client')"
+    )
+    connection.execute(
+        "INSERT INTO events (name, date, description, capacity, place)"
+        " VALUES ('Tidy', '2026-12-01', 'd', 5, 'Bolzano')"
+    )
+    connection.commit()
+    connection.close()  # a clean stop: the sidecars are checkpointed away
+
+    # The mode is persistent, which is the whole premise. Reading it opens the
+    # database and so recreates the sidecars -- the probe is closed and they are
+    # removed again, or the fixture would not be a cleanly stopped file at all.
+    probe = sqlite3.connect(original)
+    try:
+        assert probe.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    finally:
+        probe.close()
+    for sidecar in ("-wal", "-shm"):
+        Path(f"{original}{sidecar}").unlink(missing_ok=True)
+
+    source_directory.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        if os.access(source_directory, os.W_OK):
+            pytest.skip("this process can write regardless of mode (root?)")
+
+        destinations = _destinations(tmp_path)
+        written = split_database(str(original), **destinations)
+
+        assert written["accounts"] == 1
+        assert _rows(destinations["accounts"], "SELECT username FROM users") == [
+            ("alex",)
+        ]
+        assert _rows(destinations["events"], "SELECT name FROM events") == [("Tidy",)]
+
+        # The original is untouched: the copy is what was read, and no sidecar
+        # was created beside the source.
+        assert not Path(f"{original}-wal").exists()
+        assert not Path(f"{original}-shm").exists()
+    finally:
+        source_directory.chmod(stat.S_IRWXU)

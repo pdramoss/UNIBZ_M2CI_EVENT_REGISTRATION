@@ -284,3 +284,22 @@ def test_reading_a_user_without_a_token_is_refused(monkeypatch):
 
     with pytest.raises(SystemExit):
         api_cli.main(["users", "get", "4"])
+
+
+def test_a_stalled_api_exits_cleanly_instead_of_raising(capsys):
+    """A read timeout must exit 1 with a message, not a traceback.
+
+    main catches URLError, but urlopen raises a bare TimeoutError when the API
+    accepts the connection and then stalls, and TimeoutError is not a URLError.
+    That escaped as an unhandled traceback rather than the clean exit every
+    other transport failure gets.
+    """
+    with patch(
+        "scripts.api_cli.urlopen", side_effect=TimeoutError("timed out")
+    ), pytest.raises(SystemExit) as exit_info:
+        api_cli.main(["events", "list"])
+
+    assert exit_info.value.code == 1
+    message = capsys.readouterr().err
+    assert "timed out" in message or "took too long" in message
+    assert "Traceback" not in message

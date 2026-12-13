@@ -14,11 +14,20 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /workspace
 
 COPY common/requirements.txt ./common/requirements.txt
+# The three mount points are created and chowned here for the same reason the
+# service images do it: Docker initialises an empty named volume from the image's
+# content at that path, ownership included. Without this they arrive root-owned,
+# and appuser cannot write -- so migrating into volumes no service has created
+# yet failed with "unable to open database file" after reading the legacy rows
+# perfectly well.
 RUN pip install --no-cache-dir -r common/requirements.txt \
-    && useradd --create-home --uid 10001 appuser
+    && useradd --create-home --uid 10001 appuser \
+    && mkdir -p /data/accounts /data/events /data/registrations \
+    && chown -R appuser:appuser /data
 
 COPY common/ ./common/
 COPY scripts/split_database.py ./scripts/split_database.py
+COPY scripts/replay_state.py ./scripts/replay_state.py
 
 # Only the schemas, not the routes: this container creates tables, it does not
 # serve requests. Taking the real modules rather than a copy of the SQL is what
@@ -31,4 +40,6 @@ COPY services/registrations/schema.py ./services/registrations/schema.py
 # are writable by the containers that will own them.
 USER appuser
 
+# The split is the default; the replay service overrides this entrypoint, since
+# one image carries both one-shots and neither needs anything the other lacks.
 ENTRYPOINT ["python", "-m", "scripts.split_database"]

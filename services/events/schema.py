@@ -6,7 +6,12 @@ without reading another service's database, and ``event_registration_counts``
 so ``available_seats`` can be answered without counting another service's rows.
 """
 
-SCHEMA = """
+import sqlite3
+
+from common.messaging import OUTBOX_SCHEMA, migrate_outbox
+from common.replication import SESSION_REPLICA_SCHEMA
+
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -16,17 +21,7 @@ CREATE TABLE IF NOT EXISTS events (
     place TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS session_replica (
-    token_hash TEXT PRIMARY KEY,
-    user_id INTEGER,
-    role TEXT,
-    username TEXT,
-    expires_at TEXT,
-    revoked INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE INDEX IF NOT EXISTS session_replica_expires_at
-    ON session_replica (expires_at);
+{SESSION_REPLICA_SCHEMA}
 
 CREATE TABLE IF NOT EXISTS event_registration_counts (
     event_id INTEGER PRIMARY KEY,
@@ -41,24 +36,15 @@ CREATE TABLE IF NOT EXISTS applied_messages (
     applied_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS outbox (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    message_id TEXT NOT NULL UNIQUE,
-    type TEXT NOT NULL,
-    aggregate_id TEXT NOT NULL,
-    version INTEGER NOT NULL,
-    payload TEXT NOT NULL,
-    occurred_at TEXT NOT NULL,
-    sent_at TEXT
-);
-
-CREATE INDEX IF NOT EXISTS outbox_unsent ON outbox (sent_at, id);
-
--- Numbering reads MAX(version) for one aggregate on every publish, so without
--- this it full-scans a table that only ever grows. UNIQUE is the guard: a
--- duplicate (aggregate_id, version) means two writers numbered outside the
--- write lock, and failing the request is far better than a replica that
--- silently disagrees with its owner.
-CREATE UNIQUE INDEX IF NOT EXISTS outbox_aggregate
-    ON outbox (aggregate_id, version);
+{OUTBOX_SCHEMA}
 """
+
+
+def migrate(connection: sqlite3.Connection) -> None:
+    """Bring an existing database up to the current shape.
+
+    This service's own tables have never changed shape, so the only step is
+    the outbox one every service shares. Idempotent: a database already
+    carrying the column is left alone.
+    """
+    migrate_outbox(connection)

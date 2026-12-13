@@ -82,10 +82,7 @@ def test_event_and_registration_crud_enforces_capacity(api: ServiceRouter):
 
     registration_response = api.post(
         "/api/v1/registrations",
-        json={
-            "date": "2026-11-11",
-            "event_id": event_id,
-        },
+        json={"event_id": event_id},
         headers=client_headers,
     )
     assert registration_response.status_code == 201
@@ -107,28 +104,42 @@ def test_event_and_registration_crud_enforces_capacity(api: ServiceRouter):
     second_client_headers = bearer_headers(login(api, "sam", "test-password"))
     full_event = api.post(
         "/api/v1/registrations",
-        json={
-            "date": "2026-11-12",
-            "event_id": event_id,
-        },
+        json={"event_id": event_id},
         headers=second_client_headers,
     )
     assert full_event.status_code == 409
 
-    updated = api.patch(
+    # A registration's date is its event's, so a client cannot set one. The
+    # models forbid unknown fields, which is what makes this a 422 rather than
+    # a silently ignored key.
+    forged_date = api.patch(
         f"/api/v1/registrations/{registration['id']}",
         json={"date": "2026-11-13"},
         headers=client_headers,
     )
-    assert updated.status_code == 200
-    assert updated.json()["date"] == "2026-11-13"
+    assert forged_date.status_code == 422
 
+    # The event's own date is still the administrator's to change, and the
+    # registration follows it rather than keeping the date it was made on.
+    assert api.patch(
+        f"/api/v1/events/{event_id}",
+        json={"date": "2026-11-13"},
+        headers=admin_headers,
+    ).status_code == 200
+    assert api.get(
+        f"/api/v1/registrations/{registration['id']}", headers=client_headers
+    ).json()["date"] == "2026-11-13"
+
+    # Lowering capacity below the current registration count is accepted: this
+    # service holds only the lagging replicated count, so it is in no position
+    # to judge. registrations is the sole gate.
     reduce_capacity = api.patch(
         f"/api/v1/events/{event_id}",
         json={"capacity": 0},
         headers=admin_headers,
     )
-    assert reduce_capacity.status_code == 409
+    assert reduce_capacity.status_code == 200, reduce_capacity.text
+    assert reduce_capacity.json()["capacity"] == 0
 
     assert (
         api.delete(
@@ -166,7 +177,7 @@ def test_event_reports_available_seats(api: ServiceRouter):
 
     registration = api.post(
         "/api/v1/registrations",
-        json={"date": "2026-12-01", "event_id": event["id"]},
+        json={"event_id": event["id"]},
         headers=client_headers,
     )
     assert registration.status_code == 201
@@ -204,7 +215,7 @@ def test_deleting_an_event_deletes_its_registrations(api: ServiceRouter):
     client_headers = bearer_headers(login(api, "cascade-client", "test-password"))
     registration = api.post(
         "/api/v1/registrations",
-        json={"date": "2026-11-14", "event_id": event_id},
+        json={"event_id": event_id},
         headers=client_headers,
     )
     assert registration.status_code == 201
@@ -256,7 +267,7 @@ def test_available_seats_falls_after_a_registration(api: ServiceRouter):
     client_headers = bearer_headers(login(api, "counter", "test-password"))
     created = api.post(
         "/api/v1/registrations",
-        json={"date": "2026-12-01", "event_id": event_id},
+        json={"event_id": event_id},
         headers=client_headers,
     )
     assert created.status_code == 201, created.text
@@ -287,7 +298,7 @@ def test_moving_a_registration_corrects_both_events_counts(api: ServiceRouter):
     client_headers = bearer_headers(login(api, "mover", "test-password"))
     registration = api.post(
         "/api/v1/registrations",
-        json={"date": "2026-12-01", "event_id": origin},
+        json={"event_id": origin},
         headers=client_headers,
     ).json()
 
@@ -325,3 +336,155 @@ def test_a_redelivered_registration_message_does_not_double_count(
     broker.publish(envelope)
 
     assert _event(api, event_id)["available_seats"] == 4
+
+
+def test_lowering_capacity_evicts_nobody_and_leaves_registrations_the_only_gate(
+    api: ServiceRouter,
+):
+    """Capacity lowering is accepted here and enforced only by registrations.
+
+    This service keeps a replicated, lagging count, so a check against it is
+    unsound: a registration still in flight is invisible to it. The guard that
+    used to live here returned 409 on the strength of that number, which made it
+    the one path by which registrations could end up holding a capacity below
+    its own COUNT(*). It is gone, so lowering always succeeds and the overshoot
+    resolves by attrition -- nobody is evicted, and registrations keeps refusing
+    new bookings until the count drops under the new limit.
+    """
+    create_user(api, "alex")
+    create_user(api, "sam")
+    admin_headers = bearer_headers(login(api, "test-admin", "test-admin-password"))
+    client_headers = bearer_headers(login(api, "alex", "test-password"))
+    other_headers = bearer_headers(login(api, "sam", "test-password"))
+
+    event_id = api.post(
+        "/api/v1/events",
+        json={
+            "name": "Attrition",
+            "date": "2026-12-01",
+            "description": "One seat, then none",
+            "capacity": 1,
+            "place": "Bolzano",
+        },
+        headers=admin_headers,
+    ).json()["id"]
+
+    registration = api.post(
+        "/api/v1/registrations",
+        json={"event_id": event_id},
+        headers=client_headers,
+    )
+    assert registration.status_code == 201, registration.text
+    registration_id = registration.json()["id"]
+
+    lowered = api.patch(
+        f"/api/v1/events/{event_id}",
+        json={"capacity": 0},
+        headers=admin_headers,
+    )
+    assert lowered.status_code == 200, lowered.text
+    assert lowered.json()["capacity"] == 0
+    # available_seats clamps rather than going negative.
+    assert lowered.json()["available_seats"] == 0
+
+    # Nobody was evicted: the seat that is now over the limit is still held.
+    assert api.get(
+        f"/api/v1/registrations/{registration_id}", headers=client_headers
+    ).status_code == 200
+    assert api.get("/api/v1/registrations", headers=client_headers).json() == [
+        registration.json()
+    ]
+
+    # registrations is the only gate, and it refuses on the replicated capacity.
+    refused = api.post(
+        "/api/v1/registrations",
+        json={"event_id": event_id},
+        headers=other_headers,
+    )
+    assert refused.status_code == 409
+    assert refused.json() == {"detail": "Event capacity is full"}
+
+    # The replica followed the lowering rather than keeping the old limit of 1:
+    # freeing the seat does not reopen the event.
+    assert api.delete(
+        f"/api/v1/registrations/{registration_id}", headers=client_headers
+    ).status_code == 204
+    still_refused = api.post(
+        "/api/v1/registrations",
+        json={"event_id": event_id},
+        headers=other_headers,
+    )
+    assert still_refused.status_code == 409
+    assert still_refused.json() == {"detail": "Event capacity is full"}
+
+
+def test_over_subscription_is_reported_so_an_administrator_is_not_left_guessing(
+    api: ServiceRouter,
+):
+    """Lowering capacity below the registered count is allowed, and now says so.
+
+    Nobody is evicted and the overshoot resolves by attrition, which is the
+    deliberate contract -- but before this an administrator saw only a 200 and
+    had no way to tell the event was over its limit. ``available_seats`` floors
+    at 0, so the size of the overshoot could not be read from it either.
+
+    Advisory, exactly like ``available_seats``: both come from the replicated
+    counter. This warns, it does not gate -- a gate built on this number is
+    what was removed from ``update_event``, because events cannot see a
+    registration still in flight.
+    """
+    admin = bearer_headers(login(api, "test-admin", "test-admin-password"))
+    event = api.post(
+        "/api/v1/events",
+        json={
+            "name": "Oversubscribed",
+            "date": "2026-12-20",
+            "description": "Capacity lowered under the registered count",
+            "capacity": 2,
+            "place": "Bolzano",
+        },
+        headers=admin,
+    ).json()
+    event_id = event["id"]
+
+    # A healthy event reports a zero overshoot rather than omitting the field,
+    # so a client never has to cope with it being absent.
+    assert event["over_subscribed_by"] == 0
+    assert event["available_seats"] == 2
+
+    for username in ("over-one", "over-two"):
+        create_user(api, username)
+        booked = api.post(
+            "/api/v1/registrations",
+            json={"event_id": event_id},
+            headers=bearer_headers(login(api, username, "test-password")),
+        )
+        assert booked.status_code == 201, booked.text
+
+    full = api.get(f"/api/v1/events/{event_id}").json()
+    assert (full["available_seats"], full["over_subscribed_by"]) == (0, 0)
+
+    lowered = api.patch(
+        f"/api/v1/events/{event_id}", json={"capacity": 1}, headers=admin
+    )
+    assert lowered.status_code == 200, lowered.text
+    # The PATCH response itself carries the warning, so the administrator is
+    # told at the moment they cause it rather than on a later read.
+    assert lowered.json()["over_subscribed_by"] == 1
+    assert lowered.json()["available_seats"] == 0
+
+    # And it is a property of the event, not of that one response.
+    assert api.get(f"/api/v1/events/{event_id}").json()["over_subscribed_by"] == 1
+    listed = [e for e in api.get("/api/v1/events").json() if e["id"] == event_id]
+    assert listed[0]["over_subscribed_by"] == 1
+
+    # Lowering further widens it; nobody is evicted on the way.
+    api.patch(f"/api/v1/events/{event_id}", json={"capacity": 0}, headers=admin)
+    assert api.get(f"/api/v1/events/{event_id}").json()["over_subscribed_by"] == 2
+
+    # Raising capacity past the count closes it again, and the two fields swap:
+    # at most one of them is ever non-zero.
+    raised = api.patch(
+        f"/api/v1/events/{event_id}", json={"capacity": 5}, headers=admin
+    ).json()
+    assert (raised["available_seats"], raised["over_subscribed_by"]) == (3, 0)

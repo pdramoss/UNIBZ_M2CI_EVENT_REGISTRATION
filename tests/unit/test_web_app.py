@@ -1,5 +1,5 @@
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -66,7 +66,7 @@ def test_client_can_create_registration_with_server_side_token(web_client):
     assert api_request.call_args.args[1:] == (
         "POST",
         "/api/v1/registrations",
-        {"date": "2026-12-01", "event_id": "4"},
+        {"event_id": "4"},
     )
     assert api_client.token == "client-token"
 
@@ -105,15 +105,26 @@ def test_registration_form_shows_event_date_as_a_read_only_label(web_client):
     assert "registration_form.js" in page
 
 
-def test_registration_date_is_taken_from_the_selected_event(web_client):
+def test_registration_date_is_never_sent_to_the_api(web_client):
+    """The date belongs to the event, so the interface does not submit one.
+
+    It used to: the form posted no date (the field is a read-only label), so the
+    UI re-fetched the event and copied its date into the payload. That made the
+    interface the only place enforcing "a registration's date is its event's
+    date" -- a rule the API itself did not check. The API now derives the date
+    from the event, so the UI sends nothing, and a forged date in the form body
+    is dropped rather than forwarded.
+    """
     with web_client.session_transaction() as browser_session:
         browser_session["access_token"] = "client-token"
         browser_session["role"] = "client"
         browser_session["username"] = "alex"
 
     def api_response(_self, method, path, payload=None):
-        if method == "GET" and path == "/api/v1/events/4":
-            return {"id": 4, "name": "Hackathon", "date": "2026-12-01"}
+        if method == "GET" and path.startswith("/api/v1/events/"):
+            raise AssertionError(
+                "the interface re-fetched the event to derive a date"
+            )
         return {"id": 8, "date": "2026-12-01", "user_id": 3, "event_id": 4}
 
     with patch(
@@ -128,7 +139,7 @@ def test_registration_date_is_taken_from_the_selected_event(web_client):
     assert api_request.call_args.args[1:] == (
         "POST",
         "/api/v1/registrations",
-        {"event_id": "4", "date": "2026-12-01"},
+        {"event_id": "4"},
     )
 
 
@@ -553,3 +564,328 @@ def test_navigation_offers_the_profile_and_hides_the_directory(web_client):
 
     assert ">My profile</a>" in page
     assert ">Clients</a>" not in page
+
+
+def test_the_interface_names_itself_in_its_traces(tmp_path, monkeypatch):
+    """The UI traces under its own name, with its own copy of the setup.
+
+    The web image must never gain a dependency on common/, so the interface
+    cannot share the back end's tracing module; this is what keeps the
+    duplication honest.
+    """
+    from web import tracing
+
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://jaeger:4318")
+    monkeypatch.setattr(tracing, "_PROVIDER", None)
+
+    create_app(
+        {
+            "TESTING": True,
+            "SESSION_FILE_DIR": str(tmp_path / "sessions"),
+            "GATEWAY_URL": "http://gateway.test",
+        }
+    )
+
+    provider = tracing._PROVIDER
+    try:
+        assert provider is not None, "create_app did not configure tracing"
+        assert provider.resource.attributes["service.name"] == "web"
+    finally:
+        tracing.shutdown_tracing()
+
+
+def test_the_interface_does_not_import_the_backend_foundation():
+    """web/ must stay independent of common/.
+
+    Its image copies only web/, so an import added here would break the build
+    rather than fail a test -- which is why this is asserted on the source.
+    """
+    from pathlib import Path
+
+    web_directory = Path(__file__).parents[2] / "web"
+    offenders = [
+        path.name
+        for path in web_directory.glob("*.py")
+        if "common" in path.read_text(encoding="utf-8")
+        and "import common" in path.read_text(encoding="utf-8")
+    ]
+    assert offenders == []
+
+
+def test_resource_role_policy_is_the_single_source_for_both_questions():
+    """One table answers both "may this proceed" and "draw the button".
+
+    These were two helpers restating the same policy in different shapes, and
+    they had already drifted over users/create -- open in one, administrator in
+    the other. The drift was invisible because the users list is itself
+    administrator-only, so a client never reached the second question. One table
+    makes that class of disagreement unrepresentable.
+
+    The policy itself is only the interface's shape; the API enforces all of it
+    again, which is why "users"/"create" being open here is correct rather than
+    a hole: POST /api/v1/users is the public signup that creates a client, while
+    /clients and /administrators both require an administrator.
+    """
+    from web.app import RESOURCE_FIELDS, RESOURCE_ROLES, _required_role
+
+    assert set(RESOURCE_ROLES) == set(RESOURCE_FIELDS), (
+        "every generic CRUD resource needs a policy entry, even an empty one"
+    )
+    for resource, operations in RESOURCE_ROLES.items():
+        assert set(operations) <= {"list", "get", "create", "update", "delete"}, (
+            f"{resource} names an operation no route performs"
+        )
+        assert set(operations.values()) <= {"client", "administrator"}, resource
+
+    # Reading the catalogue is open; changing it is not.
+    assert _required_role("events", "list") is None
+    assert _required_role("events", "get") is None
+    for operation in ("create", "update", "delete"):
+        assert _required_role("events", operation) == "administrator"
+
+    # Signup is open; the client directory is not.
+    assert _required_role("users", "create") is None
+    for operation in ("list", "get", "update", "delete"):
+        assert _required_role("users", operation) == "administrator"
+
+    # Registrations belong to clients, every operation of them.
+    for operation in ("list", "get", "create", "update", "delete"):
+        assert _required_role("registrations", operation) == "client"
+
+
+def test_button_visibility_follows_the_operation_each_button_performs(web_client):
+    """can_create and can_modify ask about create and update, not about "write".
+
+    Both used to call one _can_write_resource(resource), so they could never
+    disagree even where the policy did.
+    """
+    from flask import session as flask_session
+
+    from web.app import _may
+
+    with web_client.application.test_request_context("/"):
+        for role, expected in (
+            ("administrator", {"events": True, "users": True, "registrations": False}),
+            ("client", {"events": False, "users": False, "registrations": True}),
+        ):
+            flask_session["role"] = role
+            for resource, allowed in expected.items():
+                assert _may(resource, "update") is allowed, (role, resource)
+
+        # users/create is open to anyone, which is what the signup form needs,
+        # and is exactly where the two old helpers disagreed.
+        flask_session["role"] = "client"
+        assert _may("users", "create") is True
+        assert _may("users", "update") is False
+
+
+def test_a_read_timeout_renders_the_timeout_page_not_a_crash(web_client):
+    """A stalled API must reach the page as 504, not escape as a crash.
+
+    urlopen raises a bare TimeoutError when the server accepts the connection
+    and then stalls -- and TimeoutError is not a URLError, so the handler that
+    catches URLError never saw it. It escaped APIClient.request and left the
+    route to raise, so a slow back end produced a 500 traceback instead of the
+    interface's own "took too long" page.
+
+    A connect timeout arrives differently, wrapped in URLError, and must also be
+    reported as a timeout rather than as an unreachable service.
+    """
+    with web_client.session_transaction() as browser_session:
+        browser_session["access_token"] = "admin-token"
+        browser_session["role"] = "administrator"
+        browser_session["username"] = "root"
+
+    # The server accepted and then stalled: a bare TimeoutError.
+    with patch("web.app.urlopen", side_effect=TimeoutError("timed out")):
+        response = web_client.get("/users")
+    assert response.status_code == 504, response.status_code
+    assert "took too long" in response.get_data(as_text=True)
+
+    # The connection itself timed out: URLError wrapping a TimeoutError.
+    with patch("web.app.urlopen", side_effect=URLError(TimeoutError("timed out"))):
+        response = web_client.get("/users")
+    assert response.status_code == 504, response.status_code
+    assert "took too long" in response.get_data(as_text=True)
+
+    # An ordinary refusal is still reported as unavailable, not as a timeout.
+    with patch("web.app.urlopen", side_effect=URLError("Connection refused")):
+        response = web_client.get("/users")
+    assert response.status_code == 502, response.status_code
+    assert "unavailable" in response.get_data(as_text=True)
+
+
+def test_the_interface_gives_up_before_the_gateway_wrapping_it_does():
+    """The nested timeout budgets have to be ordered, not equal.
+
+    A browser request for a page that needs data takes three hops on two
+    different gateway rules:
+
+        browser -> gateway -> web:5000 -> gateway -> service
+
+    The interface calls back through the same gateway that is proxying to it, so
+    one GATEWAY_TIMEOUT governs both gateway hops. All three budgets used to be
+    15s, which meant they expired together and the winner was a race -- usually
+    the outer hop, answering with the generic "the web interface is unavailable"
+    page even though the interface was fine and only the back end was slow.
+
+    So the interface must give up first, leaving its caller still waiting to
+    receive the page it renders.
+    """
+    import re
+    from pathlib import Path
+
+    from web.app import API_TIMEOUT_SECONDS
+
+    template = (
+        Path(__file__).parents[2] / "gateway" / "gateway.conf.template"
+    ).read_text(encoding="utf-8")
+    compose = (Path(__file__).parents[2] / "compose.yaml").read_text(encoding="utf-8")
+
+    # The gateway's read budget is one variable, defaulted in compose.yaml.
+    assert "proxy_read_timeout ${GATEWAY_TIMEOUT};" in template
+    default = re.search(r"GATEWAY_TIMEOUT:\s*\$\{GATEWAY_TIMEOUT:-(\d+)s\}", compose)
+    assert default, "compose.yaml no longer defaults GATEWAY_TIMEOUT in seconds"
+    gateway_timeout = int(default.group(1))
+
+    assert API_TIMEOUT_SECONDS < gateway_timeout, (
+        f"the interface waits {API_TIMEOUT_SECONDS}s but the gateway wrapping it "
+        f"waits {gateway_timeout}s: it must give up first to render its own page"
+    )
+
+
+def test_lowering_capacity_below_the_registered_count_warns_the_administrator(
+    web_client,
+):
+    """A 200 with no sign the event is now over its limit was the whole problem.
+
+    Lowering capacity below the number already registered is accepted and
+    evicts nobody. Without this the administrator saw only "Event updated." and
+    nothing about the event now holding more registrations than seats.
+    """
+    with web_client.session_transaction() as browser_session:
+        browser_session["access_token"] = "admin-token"
+        browser_session["role"] = "administrator"
+        browser_session["username"] = "event-admin"
+
+    def api_response(_self, method, path, payload=None):
+        # The PATCH, then the GET the redirect to the detail page makes.
+        assert path == "/api/v1/events/4", path
+        return {
+            "id": 4, "name": "Workshop", "date": "2026-12-01",
+            "description": "d", "capacity": 1, "place": "Bolzano",
+            "available_seats": 0, "over_subscribed_by": 2,
+        }
+
+    with patch("web.app.APIClient.request", autospec=True, side_effect=api_response):
+        response = web_client.post(
+            "/events/4/edit",
+            data={
+                "name": "Workshop", "date": "2026-12-01", "description": "d",
+                "capacity": "1", "place": "Bolzano",
+            },
+            follow_redirects=True,
+        )
+
+    assert response.status_code == 200
+    page = response.get_data(as_text=True)
+    assert "2 registrations more than its capacity" in page
+    # Said as a warning, not as a failure: the change did succeed.
+    assert 'class="message warning"' in page
+    assert "Event updated." in page
+    assert "Nobody was removed" in page
+
+
+def test_an_event_within_its_capacity_is_not_warned_about(web_client):
+    """The zero case is the normal one and must stay silent."""
+    with web_client.session_transaction() as browser_session:
+        browser_session["access_token"] = "admin-token"
+        browser_session["role"] = "administrator"
+        browser_session["username"] = "event-admin"
+
+    def api_response(_self, method, path, payload=None):
+        return {
+            "id": 4, "name": "Workshop", "date": "2026-12-01",
+            "description": "d", "capacity": 9, "place": "Bolzano",
+            "available_seats": 7, "over_subscribed_by": 0,
+        }
+
+    with patch("web.app.APIClient.request", autospec=True, side_effect=api_response):
+        response = web_client.post(
+            "/events/4/edit",
+            data={
+                "name": "Workshop", "date": "2026-12-01", "description": "d",
+                "capacity": "9", "place": "Bolzano",
+            },
+            follow_redirects=True,
+        )
+
+    page = response.get_data(as_text=True)
+    assert "more than its capacity" not in page
+    assert 'class="message warning"' not in page
+    # And the detail grid does not print a meaningless "0" row for it either.
+    assert "Registrations over capacity" not in page
+
+
+def test_the_interface_forwards_the_request_id_instead_of_minting_one(web_client):
+    """The second gateway hop has to stay the same request.
+
+    A page needing data goes browser -> gateway -> web -> gateway -> service,
+    so the interface calls the API back through the same gateway. If it did not
+    pass the inbound id on, that one user-visible request would appear in the
+    logs as two unrelated ids -- precisely where correlation is wanted.
+    """
+    with web_client.session_transaction() as browser_session:
+        browser_session["access_token"] = "admin-token"
+        browser_session["role"] = "administrator"
+        browser_session["username"] = "event-admin"
+
+    seen: list[object] = []
+
+    def record(api_client, method, path, payload=None):
+        seen.append(api_client.request_id)
+        return []
+
+    with patch("web.app.APIClient.request", autospec=True, side_effect=record):
+        web_client.get("/events", headers={"X-Request-ID": "page-load-0001"})
+        web_client.get("/events")
+
+    # Forwarded when present, and absent rather than invented when it is not --
+    # minting one here would compete with the gateway's.
+    assert seen == ["page-load-0001", ""]
+
+
+def test_an_error_page_shows_the_request_id_so_it_can_be_reported(web_client):
+    """The id is only useful if the person hitting the error can see it.
+
+    It selects every hop's log line, but until now it lived in a response header
+    nobody reads. The error page is where a user is actually standing when they
+    need it.
+    """
+    with web_client.session_transaction() as browser_session:
+        browser_session["access_token"] = "admin-token"
+        browser_session["role"] = "administrator"
+        browser_session["username"] = "event-admin"
+
+    failure = APIClientError("The API did not respond in time.", 504)
+
+    with patch("web.app.APIClient.request", autospec=True, side_effect=failure):
+        behind_gateway = web_client.get(
+            "/events", headers={"X-Request-ID": "gw-abc123def456"}
+        )
+    page = behind_gateway.get_data(as_text=True)
+    assert "The API did not respond in time." in page
+    assert "gw-abc123def456" in page
+    assert "quote this if you report the problem" in page
+
+    # Reached without the gateway there is no id, and the page says nothing
+    # rather than offering a reference nobody can look up.
+    with patch("web.app.APIClient.request", autospec=True, side_effect=failure):
+        standalone = web_client.get("/events")
+    bare = standalone.get_data(as_text=True)
+    assert "The API did not respond in time." in bare
+    assert "Reference" not in bare
+
+    # The interface must never mint one: the id on the page has to be the id in
+    # the log, so an invented value would be worse than none.
+    assert "request_id" not in bare

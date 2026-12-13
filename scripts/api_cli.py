@@ -187,7 +187,14 @@ def main(argv: list[str] | None = None) -> int:
         )
     except APIError as error:
         parser.exit(1, f"API error: {error}\n")
+    except TimeoutError:
+        # A read timeout: urlopen raises this bare, and TimeoutError is not a
+        # URLError, so without this it escapes as a traceback instead of the
+        # clean exit every other transport failure gets.
+        parser.exit(1, "The API did not respond in time: the request timed out.\n")
     except URLError as error:
+        if isinstance(error.reason, TimeoutError):
+            parser.exit(1, "The API did not respond in time: the request timed out.\n")
         parser.exit(1, f"Could not connect to API: {error.reason}\n")
 
     if args.resource == "auth" and args.operation == "login":

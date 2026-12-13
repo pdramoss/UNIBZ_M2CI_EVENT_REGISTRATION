@@ -7,6 +7,7 @@ from contextlib import ExitStack
 from fastapi.testclient import TestClient
 
 from common.messaging import InProcessBroker
+from common.replication import SESSION_REPLICA_SERVICES
 from common.security import hash_session_token
 from tests.unit.conftest import (
     build_service_app,
@@ -116,7 +117,21 @@ def test_expired_session_is_rejected(api: ServiceRouter, service_databases):
     )
 
 
-def test_validation_error_is_unchanged_by_accept_language(api: ServiceRouter):
+def test_validation_error_answers_in_the_same_shape_as_every_other_error(
+    api: ServiceRouter,
+):
+    """A schema failure carries a localized sentence, like a 404 or a 409.
+
+    FastAPI's own handler sets ``detail`` to a *list* of error objects, which
+    made ``detail`` polymorphic -- a string for every deliberate error, a list
+    here -- so a client had to branch on its type, and a Spanish client got
+    Spanish 404s but English validation text.
+
+    ``detail`` is now always the localized sentence and the per-field list moved
+    to ``errors``. Those entries keep Pydantic's English ``msg``: translating
+    them would mean mapping every validation type, which this does not attempt,
+    so the English text is asserted deliberately rather than left unexamined.
+    """
     default_response = api.post("/api/v1/users", json={})
     spanish_response = api.post(
         "/api/v1/users", json={}, headers={"Accept-Language": "es"}
@@ -124,7 +139,28 @@ def test_validation_error_is_unchanged_by_accept_language(api: ServiceRouter):
 
     assert default_response.status_code == 422
     assert spanish_response.status_code == 422
-    assert spanish_response.json() == default_response.json()
+
+    # Same shape as a 404: detail is a string, and it is localized.
+    assert default_response.json()["detail"] == "Some of the details need correcting"
+    assert (
+        spanish_response.json()["detail"]
+        == "Algunos de los datos necesitan corrección"
+    )
+
+    # The per-field list is where a form reads from, and is identical in both:
+    # the field-level text is Pydantic's and stays English on purpose.
+    errors = default_response.json()["errors"]
+    assert isinstance(errors, list) and errors
+    assert errors == spanish_response.json()["errors"]
+    assert {tuple(item["loc"]) for item in errors} >= {("body", "username")}
+    assert all(isinstance(item["msg"], str) for item in errors)
+
+    # A deliberate error carries no "errors" key, so the two are told apart by
+    # presence rather than by inspecting the type of "detail".
+    not_found = api.get("/api/v1/events/999999")
+    assert not_found.status_code == 404
+    assert isinstance(not_found.json()["detail"], str)
+    assert "errors" not in not_found.json()
 
 
 def test_administrator_can_create_clients_and_administrators(
@@ -409,8 +445,10 @@ def test_logout_returns_204_only_after_both_consumers_applied(
     assert api.post("/api/v1/auth/logout", headers=bearer_headers(token)).status_code == 204
 
     # 204 is a promise that the revocation has landed everywhere, not that it
-    # was queued: both replicas must already carry the tombstone.
-    for service in ("events", "registrations"):
+    # was queued: every replica must already carry the tombstone. Driven by the
+    # same constant logout waits on, so a new session-replica service is covered
+    # here the moment it is named there.
+    for service in SESSION_REPLICA_SERVICES:
         with sqlite3.connect(service_databases[service]) as connection:
             revoked = connection.execute(
                 "SELECT revoked FROM session_replica WHERE token_hash = ?",
@@ -487,10 +525,58 @@ def test_deleting_a_user_revokes_their_sessions_everywhere(
     assert api.get("/api/v1/registrations", headers=headers).status_code == 401
     assert api.get("/api/v1/events", headers=headers).status_code == 200  # public
 
-    for service in ("events", "registrations"):
+    for service in SESSION_REPLICA_SERVICES:
         with sqlite3.connect(service_databases[service]) as connection:
             revoked = connection.execute(
                 "SELECT revoked FROM session_replica WHERE token_hash = ?",
                 (hash_session_token(token),),
             ).fetchone()
         assert revoked is not None and revoked[0] == 1, service
+
+
+def test_session_replica_services_matches_the_awaited_count(tmp_path):
+    """Every service that honours a token must be one logout waits for.
+
+    SESSION_CONSUMER_COUNT is how many acknowledgements logout collects before
+    answering 204. Nothing else checks it, and the direction that matters fails
+    silently: set it to 1 and the whole suite still passes, because the
+    in-process broker answers ``len(handlers) >= consumer_count`` and runs every
+    handler regardless of the count. A fourth service resolving tokens would
+    then make logout report a revocation that had not reached it.
+
+    So this discovers the services from the source tree rather than from a list
+    a new service could be left out of: any ``services/<name>/consumers.py``
+    that subscribes to SessionRevoked has to be named in
+    SESSION_REPLICA_SERVICES, and naming it there is what raises the count.
+    """
+    import importlib
+    from pathlib import Path
+
+    from common.replication import SESSION_CONSUMER_COUNT, SESSION_REPLICA_SERVICES
+
+    services_directory = Path(__file__).parents[2] / "services"
+    discovered = sorted(
+        path.name
+        for path in services_directory.iterdir()
+        if (path / "main.py").is_file()
+    )
+    assert discovered, "no services were discovered; the layout must have moved"
+
+    registering = set()
+    for name in discovered:
+        try:
+            consumers = importlib.import_module(f"services.{name}.consumers")
+        except ModuleNotFoundError:
+            # A service with no consumers keeps no replica of anything.
+            continue
+        broker = InProcessBroker()
+        consumers.register(broker, str(tmp_path / f"{name}.sqlite3"))
+        if broker._handlers.get("SessionRevoked"):
+            registering.add(name)
+
+    assert registering == set(SESSION_REPLICA_SERVICES), (
+        "the services subscribing to SessionRevoked are not the ones logout "
+        f"waits for: subscribing={sorted(registering)}, "
+        f"awaited={sorted(SESSION_REPLICA_SERVICES)}"
+    )
+    assert SESSION_CONSUMER_COUNT == len(registering)

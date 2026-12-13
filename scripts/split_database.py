@@ -16,8 +16,12 @@ volumes are mounted at once:
 """
 
 import argparse
+import shutil
 import sqlite3
 import sys
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from common.database import initialize_database
@@ -27,8 +31,48 @@ from services.events.schema import SCHEMA as EVENTS_SCHEMA
 from services.registrations.schema import SCHEMA as REGISTRATIONS_SCHEMA
 
 
+@contextmanager
+def _readable_copy(source: str) -> Iterator[Path]:
+    """Hand back a writable copy of the legacy database.
+
+    The legacy volume is mounted read-only, deliberately: a failed migration
+    must not be able to damage the original. But the legacy file's persistent
+    ``journal_mode`` is ``wal``, and to open such a database SQLite has to create
+    ``-wal`` and ``-shm`` beside it -- which a read-only mount forbids. Opening
+    it in place therefore died with ``unable to open database file`` before
+    reading a row, on the *ordinary* case: a cleanly stopped deployment, whose
+    sidecars no longer exist. (Paradoxically, a crashed one worked, because its
+    ``-shm`` was still lying there for SQLite to reuse.)
+
+    So the file is copied somewhere writable and the copy is read. Its sidecars
+    come along when they exist, since on an unclean stop they hold committed
+    rows -- and the copy is opened **read-write**, because letting SQLite
+    recover that WAL is the entire point.
+
+    ``immutable=1`` is the other way to open a WAL database from a read-only
+    mount and is the wrong one: it tells SQLite the file cannot change, so the
+    WAL is ignored. On a crashed deployment that silently drops everything
+    committed only there -- including, as it happens, the schema -- and reports a
+    successful migration over the remainder. A copy costs disk space the size of
+    the source; that is the trade, and it is worth it.
+    """
+    with tempfile.TemporaryDirectory(prefix="split-legacy-") as scratch:
+        copy = Path(scratch) / Path(source).name
+        shutil.copy2(source, copy)
+        for sidecar in ("-wal", "-shm"):
+            beside = Path(f"{source}{sidecar}")
+            if beside.exists():
+                shutil.copy2(beside, Path(f"{copy}{sidecar}"))
+        yield copy
+
+
 def _read_source(source: str) -> dict[str, list[sqlite3.Row]]:
-    connection = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
+    with _readable_copy(source) as readable:
+        return _read_tables(readable)
+
+
+def _read_tables(database: Path) -> dict[str, list[sqlite3.Row]]:
+    connection = sqlite3.connect(database)
     connection.row_factory = sqlite3.Row
     try:
         return {
@@ -176,13 +220,16 @@ def split_database(
     initialize_database(registrations, REGISTRATIONS_SCHEMA)
     connection = sqlite3.connect(registrations)
     try:
+        # The legacy row's date is dropped on purpose: a registration's date is
+        # its event's, and it is projected from event_replica below rather than
+        # copied onto the registration. The legacy copy carried the same value.
         connection.executemany(
             """
-            INSERT OR REPLACE INTO registrations (id, date, user_id, event_id)
-            VALUES (?, ?, ?, ?)
+            INSERT OR REPLACE INTO registrations (id, user_id, event_id)
+            VALUES (?, ?, ?)
             """,
             [
-                (row["id"], row["date"], row["user_id"], row["event_id"])
+                (row["id"], row["user_id"], row["event_id"])
                 for row in data["registrations"]
             ],
         )
@@ -194,15 +241,20 @@ def split_database(
             """,
             sessions,
         )
-        # Capacity, not the rows: this is the half of the capacity rule that
-        # lives here, and without it the first registration after the migration
-        # would be rejected for an event that plainly exists.
+        # Capacity and date, not the rows: capacity is the half of the capacity
+        # rule that lives here -- without it the first registration after the
+        # migration would be rejected for an event that plainly exists -- and
+        # date is what every registration of that event reports as its own.
         connection.executemany(
             """
-            INSERT OR REPLACE INTO event_replica (id, capacity, version, deleted)
-            VALUES (?, ?, 0, 0)
+            INSERT OR REPLACE INTO event_replica
+                (id, capacity, date, version, deleted)
+            VALUES (?, ?, ?, 0, 0)
             """,
-            [(row["id"], row["capacity"]) for row in data["events"]],
+            [
+                (row["id"], row["capacity"], row["date"])
+                for row in data["events"]
+            ],
         )
         connection.commit()
     finally:

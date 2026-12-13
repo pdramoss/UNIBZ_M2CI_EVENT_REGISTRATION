@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, Query, Response, status
 from common.api import reject_empty_or_null_patch, update_record
 from common.dependencies import ServiceContext
 from common.messages import APIMessageError
+from common.messaging import SESSION_ISSUED, SESSION_REVOKED, USER_DELETED
 from common.replication import SESSION_CONSUMER_COUNT
 from common.models.Administrator import Administrator
 from common.security import (
@@ -116,7 +117,7 @@ def make_routers(context: ServiceContext) -> tuple[APIRouter, ...]:
         # field crosses the broker.
         context.outbox.publish(
             connection,
-            type="SessionIssued",
+            type=SESSION_ISSUED,
             aggregate_id=token_hash,
             payload={
                 "token_hash": token_hash,
@@ -148,7 +149,7 @@ def make_routers(context: ServiceContext) -> tuple[APIRouter, ...]:
         # of a revocation that never reached the other services.
         envelope = context.outbox.make_envelope(
             connection,
-            type="SessionRevoked",
+            type=SESSION_REVOKED,
             aggregate_id=session["token_hash"],
             payload={"token_hash": session["token_hash"]},
         )
@@ -392,7 +393,7 @@ def make_routers(context: ServiceContext) -> tuple[APIRouter, ...]:
         for token_hash in token_hashes:
             context.outbox.publish(
                 connection,
-                type="SessionRevoked",
+                type=SESSION_REVOKED,
                 aggregate_id=token_hash,
                 payload={"token_hash": token_hash},
             )
@@ -400,7 +401,7 @@ def make_routers(context: ServiceContext) -> tuple[APIRouter, ...]:
         # the database boundary.
         context.outbox.publish(
             connection,
-            type="UserDeleted",
+            type=USER_DELETED,
             aggregate_id=str(user_id),
             payload={"id": user_id},
         )

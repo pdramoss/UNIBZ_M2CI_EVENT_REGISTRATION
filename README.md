@@ -63,6 +63,7 @@ The back end is three services, not one. The gateway is the single entry point a
 | `/api/v1/registrations...` | registrations and the capacity check | `registrations` |
 | `/docs/accounts`, `/docs/events`, `/docs/registrations` | that service's own Swagger page | the owning service |
 | `/health` | the gateway itself | `gateway` |
+| `/jaeger/` | the tracing UI, when the `tracing` profile is running | `jaeger` |
 | `/` and every other page | the Flask web interface | `web` |
 
 Nothing outside the gateway needs to know any of this. A browser uses one address; the web interface uses that same address for its own calls and holds no backend address at all, only `GATEWAY_URL`; the CLI defaults to it too. Only the gateway publishes a port — the three services and the interface are reachable solely over the Compose network.
@@ -85,9 +86,54 @@ Each publisher writes its messages to an `outbox` table in the same transaction 
 
 Every database runs in WAL mode, set once at startup. Each service's request path and its consumer are two writers on one file, and under the default rollback journal a writer would block every reader for the length of its transaction — and the capacity check holds a write transaction.
 
+#### Distributed tracing
+
+A request can touch three services and RabbitMQ, so there is an optional seventh container that makes one of those journeys visible as a single trace. It is behind a profile, and nothing exports anything unless an endpoint is set, so an ordinary `docker compose up` is unchanged:
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318 \
+  docker compose --profile tracing up --build -d
+```
+
+All three parts are load-bearing. Without the variable the services install no provider at all and the UI's **Service** dropdown stays empty; without the profile there is no collector to export to. **`docker compose restart` will not apply the variable** — a container's environment is fixed when it is *created*, so a stack already running untraced has to be brought up with the line above again, which recreates the changed containers in place. The variable is deliberately not in `.env`: it would then apply to an ordinary `docker compose up` too, putting every container into retry-export against a collector that is not running.
+
+Then open **`http://127.0.0.1:9000/jaeger/`** — through the gateway, because Jaeger publishes no port either. The trailing slash is required; `/jaeger` answers a 302 to it, which a browser follows and a bare `curl` does not. An idle stack shows nothing to search, and the four services appear only once each has exported something — the three backends register on their own, since their healthcheck polls of `/docs/<name>/openapi.json` are themselves traced, while `web` appears after the first page request. From the terminal the service list is one call, which is the quickest check that exporting works at all:
+
+```sh
+curl -s http://127.0.0.1:9000/jaeger/api/v3/services
+# {"services":["events","registrations","accounts","web","jaeger"]}
+```
+
+That is Jaeger 2.x's query API, so the path is `/api/v3/...`; the v1 `/api/services` answers a plain-text 404 that reads like a broken gateway route and is not one. Fetching traces from it rather than the UI needs both `query.start_time_min` and `query.start_time_max`, or it replies `400 invalid query: min and max start time are required`. Searching for the `web` service and opening a `POST /login` trace shows the whole path in one place:
+
+```
+web            POST /login                        (the browser's request)
+web            POST                               (the call to the gateway)
+accounts       POST /api/v1/auth/login            (the API handler)
+accounts       publish SessionIssued              (the outbox)
+events         apply SessionIssued                (the replica write)
+registrations  apply SessionIssued                (the replica write)
+```
+
+That last pair is the part logs serve worst, and the reason for the work: the two replica writes happen after the request has already returned, on another container, out of another thread. A registration shows the same shape ending in `events apply RegistrationCreated`, the seat counter; a logout ends in both `apply SessionRevoked` spans, which is the revoked-everywhere promise made visible.
+
+Two traces captured from the running stack, each a page the interface served:
+
+![Jaeger trace timeline for an event detail page, trace 8e250a2: web GET /<resource>/<int:record_id>, 8.3ms, 2 services, depth 4, 6 spans. A web span for the browser's request contains a second web span for the outbound call, 5.5ms, which contains an events span for GET /api/v1/events/{event_id} answering 200 in 2.8ms, followed by three short events http send spans of 28, 8 and 7 microseconds](github_repo_files/Event.png)
+
+![Jaeger trace timeline for the registrations list page, trace 75687a0: web GET /<resource>, 9.8ms, 2 services, depth 4, 6 spans. A web span for the browser's request contains a second web span for the outbound call, 7.3ms, which contains a registrations span for GET /api/v1/registrations answering 200 in 4.2ms, followed by three short registrations http send spans of 61, 11 and 6 microseconds](github_repo_files/Registration.png)
+
+Both show the nesting that makes the split legible: the outer `web` span is the browser's request, the inner `web` span is the interface calling back out, and the service span inside it is the back end answering. That is the three-hop path — `browser → gateway → web → gateway → service` — and it is also why the timeout budgets have to be ordered, since the interface's 10s has to expire inside the gateway's 15s rather than alongside it. The gateway itself contributes no span, which is why each trace reports **2 services** rather than three: nginx is not instrumented, and it does not need to be, because it is the one component that carries the `X-Request-ID` the spans are tagged with.
+
+Connecting a request to the consumer it eventually reaches takes one thing that is not standard instrumentation. The span that writes an outbox row has ended by the time the drainer thread publishes it, so there is no live context left to put in a message header; instead every `outbox` row carries a `traceparent` column, written in the same transaction as the message and read back by the consumer, which continues that trace rather than starting one of its own.
+
+Two properties are preserved deliberately. Spans leave through a batching processor that queues and drops rather than blocking, so **a read still succeeds with the collector stopped** — the same rule that keeps RabbitMQ off the read path. And `/health` does not mention Jaeger: it is a development aid, not a fourth upstream. With the profile stopped, `/jaeger/` answers a short HTML 503 rather than the API's JSON, because a browser asking for a page should not receive JSON.
+
+Traces are held in memory, which is right for a development aid and wrong for anything else: stopping the container discards them.
+
 #### The gateway
 
-It is nginx: `gateway/Dockerfile` builds `FROM nginx:1.27-alpine` and copies `gateway.conf.template` into the image, so it adds no Python and no dependency to the project. The configuration is baked in rather than mounted, which makes the gateway as self-contained and as versioned as the four application images — it can run on a host that has no copy of this repository. It holds no business logic and rewrites no path — each service stays the single source of truth for its own validation and authorization.
+It is nginx: `gateway/Dockerfile` builds `FROM nginx:1.27-alpine` and copies `gateway.conf.template` into the image, so it adds no Python and no dependency to the project. The configuration is baked in rather than mounted, which makes the gateway as self-contained and as versioned as the four application images — it can run on a host that has no copy of this repository. It holds no business logic, and rewrites no path on any route to the application — each service stays the single source of truth for its own validation and authorization. The one exception is `/jaeger/`, which is stripped before being forwarded, because the tracing UI serves itself from the root and answers any prefixed path with its own single-page document.
 
 Set `GATEWAY_ACCOUNTS_UPSTREAM`, `GATEWAY_EVENTS_UPSTREAM`, `GATEWAY_REGISTRATIONS_UPSTREAM` and `GATEWAY_WEB_UPSTREAM` to point it elsewhere (`host:port`, no scheme), and `GATEWAY_TIMEOUT` to change its 15-second upstream timeout. Only nginx's own failures produce a gateway-authored body, and each path answers in the shape its caller expects: an unreachable service gives 502 and a slow one 504, both as the API's `{"detail": ...}`, while an unavailable interface gives a short HTML 503 page, since a browser asking for a page should not receive JSON. An `/api/v1` path no service owns gets the gateway's own JSON 404. The parts fail independently: with a backend service stopped, the interface still loads and the other services still answer.
 

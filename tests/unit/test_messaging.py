@@ -101,7 +101,7 @@ def test_publish_numbers_versions_per_aggregate(tmp_path):
     connection = connect(database_path)
     try:
         for aggregate in ("event-1", "event-1", "event-2"):
-            publish(connection, type="EventCapacityChanged",
+            publish(connection, type="EventChanged",
                     aggregate_id=aggregate, payload={})
         connection.commit()
     finally:
@@ -240,7 +240,7 @@ def test_an_ordinary_read_succeeds_when_the_broker_is_unreachable(
         # message is committed to the outbox and delivered when it recovers.
         created = router.post(
             "/api/v1/registrations",
-            json={"date": "2026-12-01", "event_id": event_id},
+            json={"event_id": event_id},
             headers=client_headers,
         )
         assert created.status_code == 201, created.text
@@ -399,7 +399,7 @@ def test_available_seats_recovers_when_a_registered_user_is_deleted(
         client_headers = bearer_headers(login(api, "deleted-later", "test-password"))
         registered = api.post(
             "/api/v1/registrations",
-            json={"date": "2026-11-11", "event_id": event_id},
+            json={"event_id": event_id},
             headers=client_headers,
         )
         assert registered.status_code == 201, registered.text
@@ -767,3 +767,444 @@ def test_run_consumers_binds_only_the_subscribed_types(fake_pika):
 
     connection = fake_pika.connections[0]
     assert ("exchange_declare", "event_registration") in connection.log
+
+
+def _drained_envelope(database_path, event_type: str = "SessionIssued") -> dict:
+    """The envelope the drainer reconstructs from a row and hands the broker."""
+    broker = InProcessBroker()
+    received: list[dict] = []
+    broker.subscribe(event_type, received.append)
+    OutboxDrainer(database_path, broker).drain_once()
+    assert received, "nothing was drained"
+    return received[0]
+
+
+def test_an_outbox_row_carries_the_publishing_trace_context(tmp_path):
+    """The context has to survive in the row, not in an AMQP header.
+
+    The drainer publishes from its own thread, after the request that wrote the
+    row has returned and its span has ended, so at publish time there is no
+    live context left to propagate. Persisting it with the message is the only
+    thing that puts a request and the consumer it eventually reaches in one
+    trace.
+    """
+    from opentelemetry.sdk.trace import TracerProvider
+
+    tracer = TracerProvider().get_tracer("test")
+    database_path = _database(tmp_path)
+
+    connection = connect(database_path)
+    try:
+        with tracer.start_as_current_span("POST /api/v1/auth/login") as span:
+            trace_id = span.get_span_context().trace_id
+            publish(
+                connection,
+                type="SessionIssued",
+                aggregate_id="token-abc",
+                payload={"token_hash": "abc"},
+            )
+            connection.commit()
+    finally:
+        connection.close()
+
+    envelope = _drained_envelope(database_path)
+    assert envelope["traceparent"] is not None
+    assert f"{trace_id:032x}" in envelope["traceparent"]
+
+
+def test_a_consumer_applies_its_message_in_the_publishing_trace(tmp_path):
+    """One trace spans the request that caused a change and the replica write.
+
+    This is the whole point of carrying the context: without it the consumer's
+    work is a disconnected trace per message and the asynchronous half of the
+    system cannot be followed from the action that triggered it.
+    """
+    from opentelemetry import trace as trace_api
+    from opentelemetry.sdk.trace import TracerProvider
+
+    tracer = TracerProvider().get_tracer("test")
+    database_path = _database(tmp_path)
+
+    applied_in: list[int] = []
+    broker = InProcessBroker()
+    broker.subscribe(
+        "SessionIssued",
+        lambda _: applied_in.append(
+            trace_api.get_current_span().get_span_context().trace_id
+        ),
+    )
+
+    connection = connect(database_path)
+    try:
+        with tracer.start_as_current_span("POST /api/v1/auth/login") as span:
+            trace_id = span.get_span_context().trace_id
+            publish(
+                connection,
+                type="SessionIssued",
+                aggregate_id="token-abc",
+                payload={"token_hash": "abc"},
+            )
+            connection.commit()
+    finally:
+        connection.close()
+
+    OutboxDrainer(database_path, broker).drain_once()
+
+    assert applied_in == [trace_id]
+
+
+def test_a_message_published_outside_a_trace_still_flows(tmp_path):
+    """Tracing is opt-in, so the untraced path is the default one.
+
+    With no provider and no current span there is no context to carry, and the
+    outbox, the drainer and the consumer all have to behave exactly as they did
+    before tracing existed.
+    """
+    database_path = _database(tmp_path)
+
+    connection = connect(database_path)
+    try:
+        publish(
+            connection,
+            type="SessionIssued",
+            aggregate_id="token-abc",
+            payload={"token_hash": "abc"},
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    envelope = _drained_envelope(database_path)
+    assert envelope["traceparent"] is None
+    assert envelope["payload"] == {"token_hash": "abc"}
+
+
+def test_message_types_are_named_once_and_every_one_has_both_ends():
+    """A publisher and its consumer have to agree, and nothing else makes them.
+
+    A message type is the only thing crossing a service boundary -- no service
+    reads another's database or calls it over HTTP -- and the names used to be
+    bare string literals retyped at each end. Renaming one end broke nothing
+    structural: the failure surfaced in the *producer's* test file, and only
+    because the per-service suites drive all three services through one facade.
+
+    So two things are checked. The names come from common.messaging, so a typo
+    is an ImportError rather than a message nobody consumes; and every type has
+    a publisher and a consumer, so neither end can be dropped silently.
+    """
+    import ast
+    from pathlib import Path
+
+    from common import messaging
+    from common.messaging import MESSAGE_TYPES
+
+    root = Path(__file__).parents[2]
+    sources = [root / "common" / "replication.py"]
+    for service in ("accounts", "events", "registrations"):
+        for module in ("routes.py", "consumers.py"):
+            path = root / "services" / service / module
+            if path.exists():
+                sources.append(path)
+
+    by_name = {
+        name: value
+        for name, value in vars(messaging).items()
+        if isinstance(value, str) and value in MESSAGE_TYPES
+    }
+
+    published: set[str] = set()
+    subscribed_statically: set[str] = set()
+    literals: list[str] = []
+
+    for path in sources:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+
+            # A publish site: type=<something>.
+            for keyword in node.keywords:
+                if keyword.arg != "type":
+                    continue
+                value = keyword.value
+                if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    literals.append(f"{path.name}:{value.lineno} type={value.value!r}")
+                elif isinstance(value, ast.Name) and value.id in by_name:
+                    published.add(by_name[value.id])
+
+            # A subscribe site: broker.subscribe(<something>, handler).
+            func = node.func
+            if not (isinstance(func, ast.Attribute) and func.attr == "subscribe"):
+                continue
+            if not node.args:
+                continue
+            first = node.args[0]
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                literals.append(
+                    f"{path.name}:{first.lineno} subscribe({first.value!r})"
+                )
+            elif isinstance(first, ast.Name) and first.id in by_name:
+                subscribed_statically.add(by_name[first.id])
+
+    assert not literals, (
+        "these publish/subscribe sites name a message type as a bare string "
+        "instead of importing it from common.messaging, which is what let the "
+        f"two ends drift: {literals}"
+    )
+
+    # The consumers are asked at runtime too, because a subscription made in a
+    # loop reaches ``subscribe`` as a loop variable, which no static read of the
+    # call site can resolve.
+    class RecordingBroker:
+        def __init__(self) -> None:
+            self.types: set[str] = set()
+
+        def subscribe(self, event_type, handler) -> None:  # noqa: ARG002
+            self.types.add(str(event_type))
+
+    subscribed = set(subscribed_statically)
+    consuming = [
+        service
+        for service in ("accounts", "events", "registrations")
+        if (root / "services" / service / "consumers.py").exists()
+    ]
+    # accounts has no consumers.py at all: it publishes and never subscribes.
+    assert consuming == ["events", "registrations"], consuming
+    for service in consuming:
+        module = __import__(f"services.{service}.consumers", fromlist=["register"])
+        broker = RecordingBroker()
+        module.register(broker, ":memory:", None)
+        subscribed |= broker.types
+
+    unknown = (published | subscribed) - set(MESSAGE_TYPES)
+    assert not unknown, f"published or consumed but not in MESSAGE_TYPES: {sorted(unknown)}"
+
+    never_consumed = published - subscribed
+    assert not never_consumed, (
+        "published by one service and consumed by none, so the message is sent "
+        f"and dropped: {sorted(never_consumed)}"
+    )
+
+    never_published = subscribed - published
+    assert not never_published, (
+        "consumed by a service but published by none, so the consumer can never "
+        f"fire: {sorted(never_published)}"
+    )
+
+    # And the roster itself stays honest: a name in MESSAGE_TYPES that no code
+    # uses is dead vocabulary, exactly like a dead message key.
+    unused = set(MESSAGE_TYPES) - published - subscribed
+    assert not unused, f"in MESSAGE_TYPES but neither published nor consumed: {sorted(unused)}"
+
+
+def test_replay_rebuilds_a_replica_that_was_lost(service_databases, monkeypatch):
+    """The hole the change-only messaging leaves, and the path that fills it.
+
+    Durable queues cover a service that was *stopped*. They do nothing for one
+    whose replica was wiped, restored from a backup, or belongs to a service
+    that did not exist when the changes happened: the outbox publishes each row
+    once (``WHERE sent_at IS NULL``) and a topic exchange discards anything no
+    queue is bound to. Before this, only a further edit to an event would ever
+    repair it -- so an event nobody touched again stayed permanently unbookable.
+    """
+    from contextlib import ExitStack
+
+    from fastapi.testclient import TestClient
+
+    from scripts.replay_state import replay_events, replay_sessions
+    from tests.unit.conftest import (
+        ServiceRouter,
+        bearer_headers,
+        build_service_app,
+        create_user,
+        login,
+    )
+
+    monkeypatch.setenv("ADMIN_USERNAME", "test-admin")
+    monkeypatch.setenv("ADMIN_PASSWORD", "test-admin-password")
+    broker = InProcessBroker()
+
+    with ExitStack() as stack:
+        clients = {
+            name: stack.enter_context(
+                TestClient(
+                    build_service_app(name, service_databases[name], broker=broker)
+                )
+            )
+            for name in ("accounts", "events", "registrations")
+        }
+        api = ServiceRouter(clients)
+        admin = bearer_headers(login(api, "test-admin", "test-admin-password"))
+        create_user(api, "ana")
+        token = login(api, "ana", "test-password")
+        client = bearer_headers(token)
+        event_id = api.post(
+            "/api/v1/events",
+            json={
+                "name": "Outlives its replica",
+                "date": "2026-12-01",
+                "description": "d",
+                "capacity": 9,
+                "place": "Bolzano",
+            },
+            headers=admin,
+        ).json()["id"]
+        assert api.post(
+            "/api/v1/registrations", json={"event_id": event_id}, headers=client
+        ).status_code == 201
+
+        def replica_rows(table: str) -> list:
+            with sqlite3.connect(service_databases["registrations"]) as connection:
+                return connection.execute(f"SELECT * FROM {table}").fetchall()
+
+        # The registrations volume is lost. Taken in two steps, because the two
+        # replicas fail differently and the auth one fails first.
+        with sqlite3.connect(service_databases["registrations"]) as connection:
+            connection.execute("DELETE FROM event_replica")
+            connection.execute("DELETE FROM registrations")
+
+        # The event is still served by its owner, and now unbookable: 503 rather
+        # than 404, since this service cannot tell a lost replica from one that
+        # has not arrived yet.
+        assert api.get(f"/api/v1/events/{event_id}").status_code == 200
+        stranded = api.post(
+            "/api/v1/registrations", json={"event_id": event_id}, headers=client
+        )
+        assert stranded.status_code == 503, stranded.text
+
+        # And with the session replica gone too, the token this service was told
+        # about is rejected outright -- what a newly added token-resolving
+        # service sees for every session issued before it existed.
+        with sqlite3.connect(service_databases["registrations"]) as connection:
+            connection.execute("DELETE FROM session_replica")
+        assert api.get("/api/v1/registrations", headers=client).status_code == 401
+
+        # Replay, then let each owner's drainer publish what it wrote. Nothing
+        # in the replay touches the broker or another service's database.
+        assert replay_sessions(str(service_databases["accounts"])) >= 2
+        assert replay_events(str(service_databases["events"])) == 1
+        for owner in ("accounts", "events"):
+            OutboxDrainer(str(service_databases[owner]), broker).drain_once()
+
+        assert len(replica_rows("event_replica")) == 1
+        assert replica_rows("session_replica"), "the session replica is still empty"
+
+        # The token works again and the event is bookable again.
+        assert api.get("/api/v1/registrations", headers=client).status_code == 200
+        assert api.post(
+            "/api/v1/registrations", json={"event_id": event_id}, headers=client
+        ).status_code == 201
+
+        # Idempotent in the sense that matters: a second replay leaves the
+        # replicated state identical. The session consumer returns early on an
+        # existing row, and the event upsert carries the same projection.
+        def replicated_state() -> tuple:
+            with sqlite3.connect(service_databases["registrations"]) as connection:
+                return (
+                    connection.execute(
+                        "SELECT id, capacity, date, deleted FROM event_replica"
+                    ).fetchall(),
+                    connection.execute(
+                        "SELECT token_hash, user_id, role, username, revoked"
+                        " FROM session_replica"
+                    ).fetchall(),
+                )
+
+        before = replicated_state()
+        registrations_before = replica_rows("registrations")
+        replay_sessions(str(service_databases["accounts"]))
+        replay_events(str(service_databases["events"]))
+        for owner in ("accounts", "events"):
+            OutboxDrainer(str(service_databases[owner]), broker).drain_once()
+
+        assert replicated_state() == before
+        assert replica_rows("registrations") == registrations_before
+
+        # What a repeat replay *does* advance is event_replica.version: each one
+        # publishes a new message in the aggregate's sequence, so the guard sees
+        # a higher number and re-applies the same projection. Monotonic, so it
+        # can never make a later genuine change look stale.
+        with sqlite3.connect(service_databases["registrations"]) as connection:
+            version = connection.execute(
+                "SELECT version FROM event_replica WHERE id = ?", (event_id,)
+            ).fetchone()[0]
+        assert version >= 3
+
+
+def test_replay_deliberately_excludes_the_delta_built_seat_counter():
+    """The one replica replay must not touch, and why it is not an oversight.
+
+    ``event_registration_counts`` is built from RegistrationCreated and
+    RegistrationDeleted *deltas*, deduplicated by ``applied_messages`` on message
+    id. That guard recognises the same message arriving twice; it cannot
+    recognise a fresh message restating a fact already counted, so replaying
+    registrations would add every seat a second time.
+
+    The counter is advisory -- nothing enforces on it -- and its repair is
+    recomputation, which ``split_database.py`` does offline. Making it
+    replayable needs a message carrying a total rather than a delta, which is a
+    schema decision rather than a script.
+    """
+    import inspect
+
+    import scripts.replay_state as replay_state
+
+    replayable = {
+        name.removeprefix("replay_")
+        for name, value in vars(replay_state).items()
+        if name.startswith("replay_") and inspect.isfunction(value)
+    }
+    assert replayable == {"sessions", "events"}, (
+        "a third replay function appeared; if it publishes registrations, the "
+        f"seat counter will double-count: {sorted(replayable)}"
+    )
+
+    # The exclusion has to stay explained, or the next reader removes it as an
+    # oversight and reintroduces the double count.
+    assert "deltas" in replay_state.__doc__
+    assert "second time" in replay_state.__doc__
+
+
+def test_replay_skips_sessions_that_have_already_expired(tmp_path):
+    """Only live state is replayed, which is what keeps replay safe.
+
+    A revoked session is already gone from ``auth_sessions`` and a deleted event
+    from ``events``, so neither can be reintroduced -- that much follows from
+    reading the owning table. Expiry is the one case the table cannot express on
+    its own, so it is filtered here. An expired row would be harmless (the
+    replica prunes, and the auth dependency checks ``expires_at``), but it is
+    noise republished to every consumer on every run.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from common.database import initialize_database
+    from scripts.replay_state import replay_sessions
+    from services.accounts.schema import SCHEMA, migrate
+
+    database = tmp_path / "accounts.sqlite3"
+    initialize_database(str(database), SCHEMA, migrate)
+
+    now = datetime.now(timezone.utc)
+    connection = sqlite3.connect(database)
+    try:
+        connection.executemany(
+            "INSERT INTO auth_sessions (token_hash, user_id, role, username,"
+            " expires_at) VALUES (?, NULL, 'client', ?, ?)",
+            [
+                ("live-token", "still-here", (now + timedelta(hours=1)).isoformat()),
+                ("stale-token", "long-gone", (now - timedelta(hours=1)).isoformat()),
+            ],
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    assert replay_sessions(str(database), dry_run=True) == 1
+    assert replay_sessions(str(database)) == 1
+
+    with sqlite3.connect(database) as connection:
+        published = [
+            row[0]
+            for row in connection.execute("SELECT aggregate_id FROM outbox").fetchall()
+        ]
+    assert published == ["live-token"], published

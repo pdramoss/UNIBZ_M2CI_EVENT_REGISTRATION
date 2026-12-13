@@ -19,7 +19,11 @@ from fastapi import APIRouter, Depends, Query, Response, status
 from common.api import reject_empty_or_null_patch, update_record
 from common.dependencies import ServiceContext
 from common.messages import APIMessageError
-from common.messaging import retry_lookup
+from common.messaging import (
+    REGISTRATION_CREATED,
+    REGISTRATION_DELETED,
+    retry_lookup,
+)
 from common.models.Client import Client
 from services.registrations.schemas import (
     RegistrationCreate,
@@ -35,6 +39,19 @@ def make_routers(context: ServiceContext) -> tuple[APIRouter, ...]:
     ROUTERS = (registrations_router,)
 
 
+    # A registration has no date column: the date it reports is its event's,
+    # read through the replica. Every read path shares this projection so none
+    # of them can answer with a date the event does not have.
+    REGISTRATION_PROJECTION = """
+        SELECT registrations.id AS id,
+               event_replica.date AS date,
+               registrations.user_id AS user_id,
+               registrations.event_id AS event_id
+        FROM registrations
+        JOIN event_replica ON event_replica.id = registrations.event_id
+    """
+
+
     def _read_registration(row: sqlite3.Row) -> RegistrationRead:
         return RegistrationRead(
             id=row["id"],
@@ -48,7 +65,7 @@ def make_routers(context: ServiceContext) -> tuple[APIRouter, ...]:
         connection: sqlite3.Connection, registration_id: int
     ) -> sqlite3.Row:
         row = connection.execute(
-            "SELECT id, date, user_id, event_id FROM registrations WHERE id = ?",
+            f"{REGISTRATION_PROJECTION} WHERE registrations.id = ?",
             (registration_id,),
         ).fetchone()
         if row is None:
@@ -60,9 +77,8 @@ def make_routers(context: ServiceContext) -> tuple[APIRouter, ...]:
         connection: sqlite3.Connection, registration_id: int, client_id: int
     ) -> sqlite3.Row:
         row = connection.execute(
-            """
-            SELECT id, date, user_id, event_id
-            FROM registrations WHERE id = ? AND user_id = ?
+            f"""{REGISTRATION_PROJECTION}
+            WHERE registrations.id = ? AND registrations.user_id = ?
             """,
             (registration_id, client_id),
         ).fetchone()
@@ -74,8 +90,19 @@ def make_routers(context: ServiceContext) -> tuple[APIRouter, ...]:
     def _event_capacity(
         connection: sqlite3.Connection, event_id: int
     ) -> sqlite3.Row | None:
+        """The replicated event, or None until it is usable.
+
+        ``date IS NOT NULL`` is part of being usable, not a detail: a
+        registration projects its date from this row, so a replica that has a
+        capacity but no date yet cannot describe a registration. Treating it as
+        absent lets _await_event_replica retry for it, the same as for a row
+        that has not arrived at all.
+        """
         return connection.execute(
-            "SELECT capacity FROM event_replica WHERE id = ? AND deleted = 0",
+            """
+            SELECT capacity, date FROM event_replica
+            WHERE id = ? AND deleted = 0 AND date IS NOT NULL
+            """,
             (event_id,),
         ).fetchone()
 
@@ -86,11 +113,34 @@ def make_routers(context: ServiceContext) -> tuple[APIRouter, ...]:
         transaction would hold the write lock against the very consumer that has
         to deliver the row, and under WAL the transaction's read snapshot would
         never see it anyway.
+
+        Giving up is answered by *what this service knows*, which is the whole
+        point of the split. A tombstoned row is knowledge: the event existed and
+        was deleted, so 404 is the truth and retrying is pointless. **No row at
+        all is not knowledge** -- this service may not ask ``events``, so it
+        cannot tell an id that never existed from one whose EventCreated has not
+        arrived. Answering 404 there claimed the first and was wrong whenever the
+        consumer ran slower than the retry budget (5 x 50ms): the API denied an
+        event it was simultaneously serving in the catalogue, with a status that
+        tells the client not to retry. 503 says what is actually true -- not
+        answerable yet -- and Retry-After makes it actionable.
         """
-        if _event_capacity(connection, event_id) is None and (
-            retry_lookup(lambda: _event_capacity(connection, event_id)) is None
-        ):
+        if _event_capacity(connection, event_id) is not None:
+            return
+        if retry_lookup(lambda: _event_capacity(connection, event_id)) is not None:
+            return
+
+        deleted = connection.execute(
+            "SELECT 1 FROM event_replica WHERE id = ? AND deleted = 1",
+            (event_id,),
+        ).fetchone()
+        if deleted is not None:
             raise APIMessageError(status_code=404, key="event_not_found")
+        raise APIMessageError(
+            status_code=503,
+            key="event_not_yet_replicated",
+            headers={"Retry-After": "1"},
+        )
 
     def _validate_registration(
         connection: sqlite3.Connection,
@@ -136,15 +186,12 @@ def make_routers(context: ServiceContext) -> tuple[APIRouter, ...]:
         try:
             _validate_registration(connection, client.id, payload.event_id)
             cursor = connection.execute(
-                """
-                INSERT INTO registrations (date, user_id, event_id)
-                VALUES (?, ?, ?)
-                """,
-                (payload.date.isoformat(), client.id, payload.event_id),
+                "INSERT INTO registrations (user_id, event_id) VALUES (?, ?)",
+                (client.id, payload.event_id),
             )
             context.outbox.publish(
                 connection,
-                type="RegistrationCreated",
+                type=REGISTRATION_CREATED,
                 aggregate_id=str(cursor.lastrowid),
                 payload={"id": cursor.lastrowid, "event_id": payload.event_id},
             )
@@ -169,9 +216,9 @@ def make_routers(context: ServiceContext) -> tuple[APIRouter, ...]:
         client: Client = Depends(context.require_client),
     ):
         rows = connection.execute(
-            """
-            SELECT id, date, user_id, event_id
-            FROM registrations WHERE user_id = ? ORDER BY id LIMIT ? OFFSET ?
+            f"""{REGISTRATION_PROJECTION}
+            WHERE registrations.user_id = ?
+            ORDER BY registrations.id LIMIT ? OFFSET ?
             """,
             (client.id, limit, offset),
         ).fetchall()
@@ -207,21 +254,19 @@ def make_routers(context: ServiceContext) -> tuple[APIRouter, ...]:
             current = _get_client_registration(connection, registration_id, client.id)
             event_id = updates.get("event_id", current["event_id"])
             _validate_registration(connection, client.id, event_id, registration_id)
-            if "date" in updates:
-                updates["date"] = updates["date"].isoformat()
             if event_id != current["event_id"]:
                 # Two messages, not one "moved": events keeps a count per event,
                 # and a single message would leave the old event permanently
                 # short a seat.
                 context.outbox.publish(
                     connection,
-                    type="RegistrationDeleted",
+                    type=REGISTRATION_DELETED,
                     aggregate_id=str(registration_id),
                     payload={"id": registration_id, "event_id": current["event_id"]},
                 )
                 context.outbox.publish(
                     connection,
-                    type="RegistrationCreated",
+                    type=REGISTRATION_CREATED,
                     aggregate_id=str(registration_id),
                     payload={"id": registration_id, "event_id": event_id},
                 )
@@ -267,7 +312,7 @@ def make_routers(context: ServiceContext) -> tuple[APIRouter, ...]:
         )
         context.outbox.publish(
             connection,
-            type="RegistrationDeleted",
+            type=REGISTRATION_DELETED,
             aggregate_id=str(registration_id),
             payload={"id": registration_id, "event_id": current["event_id"]},
         )

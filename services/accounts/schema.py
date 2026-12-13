@@ -6,8 +6,10 @@ the only one that needs no replica: nothing it reads belongs to another service.
 
 import sqlite3
 
+from common.messaging import OUTBOX_SCHEMA, migrate_outbox
 
-SCHEMA = """
+
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -30,31 +32,12 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
 CREATE INDEX IF NOT EXISTS auth_sessions_expires_at
     ON auth_sessions (expires_at);
 
-CREATE TABLE IF NOT EXISTS outbox (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    message_id TEXT NOT NULL UNIQUE,
-    type TEXT NOT NULL,
-    aggregate_id TEXT NOT NULL,
-    version INTEGER NOT NULL,
-    payload TEXT NOT NULL,
-    occurred_at TEXT NOT NULL,
-    sent_at TEXT
-);
-
-CREATE INDEX IF NOT EXISTS outbox_unsent ON outbox (sent_at, id);
-
--- Numbering reads MAX(version) for one aggregate on every publish, so without
--- this it full-scans a table that only ever grows. UNIQUE is the guard: a
--- duplicate (aggregate_id, version) means two writers numbered outside the
--- write lock, and failing the request is far better than a replica that
--- silently disagrees with its owner.
-CREATE UNIQUE INDEX IF NOT EXISTS outbox_aggregate
-    ON outbox (aggregate_id, version);
+{OUTBOX_SCHEMA}
 """
 
 
 def migrate(connection: sqlite3.Connection) -> None:
-    """Bring an existing users table up to the current shape.
+    """Bring an existing database up to the current shape.
 
     Only this service has a users table, so this migration lives here rather
     than in common/. It is idempotent: a database already carrying the column is
@@ -69,3 +52,5 @@ def migrate(connection: sqlite3.Connection) -> None:
                 CHECK (role IN ('client', 'administrator'))
             """
         )
+
+    migrate_outbox(connection)

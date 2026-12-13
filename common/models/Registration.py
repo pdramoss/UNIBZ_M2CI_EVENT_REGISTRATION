@@ -5,14 +5,22 @@ from common.models.Client import Client
 
 
 class Registration:
+    """A client's place at an event.
+
+    The date is taken from the event rather than passed in: a registration's
+    date *is* its event's date, which is why the API derives it from
+    ``event_replica`` and refuses one in a payload. This used to accept a date
+    of its own, which no longer describes anything the system allows.
+    """
+
     id: int
     date: date
     userId: int
     eventId: int
 
-    def __init__(self, id: int, date: date, client: Client, event: Event) -> None:
+    def __init__(self, id: int, client: Client, event: Event) -> None:
         self.id = id
-        self.date = date
+        self.date = event.get_date()
         self.userId = client.get_id()
         self.eventId = event.get_id()
 

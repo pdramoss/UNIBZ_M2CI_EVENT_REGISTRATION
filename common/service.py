@@ -19,13 +19,21 @@ import time
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 
-from fastapi import APIRouter, FastAPI, Request
+from fastapi import APIRouter, FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
 from common.database import initialize_database
 from common.dependencies import ServiceContext, make_service_context
 from common.messages import APIMessageError, translate_message
 from common.messaging import TRANSPORT_ERRORS, Broker, Outbox, OutboxDrainer
+from common.tracing import (
+    configure_tracing,
+    record_api_error,
+    record_request_id,
+    shutdown_tracing,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +84,7 @@ def make_lifespan(
                 drainer.stop()
             if thread is not None:
                 thread.join(timeout=5)
+            shutdown_tracing()
 
     return lifespan
 
@@ -141,10 +150,33 @@ def _consume_with_reconnect(
             time.sleep(delay_seconds)
 
 
+def _instrument(app: FastAPI, service_name: str) -> None:
+    """Install tracing on one service's app, if tracing is switched on.
+
+    A no-op when OTEL_EXPORTER_OTLP_ENDPOINT is unset, which is every default
+    run and the whole unit suite: ``configure_tracing`` returns None and
+    nothing here is reached.
+    """
+    if configure_tracing(service_name) is None:
+        return
+
+    from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+    from opentelemetry.instrumentation.sqlite3 import SQLite3Instrumentor
+
+    FastAPIInstrumentor.instrument_app(app)
+
+    # sqlite3 is patched at module level rather than per app, so this has to be
+    # guarded: the unit suite builds all three services in one interpreter, and
+    # instrumenting a second time raises.
+    if not SQLite3Instrumentor().is_instrumented_by_opentelemetry:
+        SQLite3Instrumentor().instrument()
+
+
 def build_app(
     *,
     title: str,
     description: str,
+    service_name: str | None = None,
     routers: Iterable[APIRouter],
     docs_url: str,
     openapi_url: str,
@@ -179,10 +211,40 @@ def build_app(
         swagger_ui_oauth2_redirect_url=swagger_ui_oauth2_redirect_url,
     )
 
+    _instrument(app, service_name or title)
+
+    @app.middleware("http")
+    async def log_request_identity(request: Request, call_next):
+        """Log every request against the id the gateway gave it.
+
+        This is what makes a failure followable across services with tracing
+        off, which is the default. The gateway mints the id, keeps an inbound
+        one so a page's two trips through it stay one identifier, and returns it
+        to the client; each service writes it beside its own answer, so one
+        reported id selects every hop's line.
+
+        uvicorn's access log cannot carry a header, hence a line of our own. A
+        request arriving without the id -- a direct call, or the unit suite --
+        is logged with "-" rather than treated as an error.
+        """
+        request_id = request.headers.get("x-request-id") or "-"
+        record_request_id(request_id)
+        response = await call_next(request)
+        logger.info(
+            "request=%s %s %s -> %s",
+            request_id,
+            request.method,
+            request.url.path,
+            response.status_code,
+        )
+        return response
+
     @app.exception_handler(APIMessageError)
     async def localize_api_message(
         request: Request, error: APIMessageError
     ) -> JSONResponse:
+        # So a trace says which of the keys sharing this status it was.
+        record_api_error(error.message_key)
         return JSONResponse(
             status_code=error.status_code,
             content={
@@ -192,6 +254,36 @@ def build_app(
                 )
             },
             headers=error.headers,
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def localize_validation_error(
+        request: Request, error: RequestValidationError
+    ) -> JSONResponse:
+        """Give a schema failure the same body shape as every other error.
+
+        FastAPI's own handler answers with ``detail`` set to a *list* of error
+        objects, while every deliberate error answers with ``detail`` set to a
+        localized string. That made ``detail`` polymorphic: a client had to
+        branch on its type, and a Spanish client received Spanish 404s but
+        English validation text.
+
+        So ``detail`` is always the localized sentence, and the per-field list
+        moves to ``errors`` -- additive, and still there for a form that wants
+        to attach a message to the field it belongs to. The field-level ``msg``
+        text comes from Pydantic and stays English; translating it would mean
+        mapping every validation type, which is not what this fixes.
+        """
+        record_api_error("request_validation_failed")
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content={
+                "detail": translate_message(
+                    "request_validation_failed",
+                    request.headers.get("accept-language"),
+                ),
+                "errors": jsonable_encoder(error.errors()),
+            },
         )
 
     for router in routers:
@@ -236,6 +328,7 @@ def build_service(
     return build_app(
         title=f"UNIBZ Event Registration - {name}",
         description=description,
+        service_name=name,
         routers=make_routers(context),
         docs_url=f"/docs/{name}",
         openapi_url=f"/docs/{name}/openapi.json",

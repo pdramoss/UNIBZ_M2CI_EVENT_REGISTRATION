@@ -47,6 +47,9 @@
   /* Not in the Figma guide: the app needs an error colour. */
   --danger: #ff6b6b;
   --danger-bg: #3a1f1f;
+  /* Nor a warning one: something worth noticing that is not a failure. */
+  --warning: #ffc861;
+  --warning-bg: #3a2f1a;
 
   /* Typography */
   --font-sans: "Lexend", "Segoe UI", system-ui, -apple-system, sans-serif;
@@ -227,6 +230,11 @@ input:focus, textarea:focus, select:focus {
   background: color-mix(in srgb, var(--accent) 10%, transparent);
   color: var(--green-80);
 }
+.message.warning {
+  border-color: color-mix(in srgb, var(--warning) 35%, transparent);
+  background: var(--warning-bg);
+  color: var(--warning);
+}
 .message.error {
   border-color: color-mix(in srgb, var(--danger) 35%, transparent);
   background: var(--danger-bg);
@@ -394,3 +402,9 @@ form.auth-form { gap: 40px; }
   .auth-panel__corner { display: none; }
   .footer-bar { border-radius: var(--radius-lg); }
 }
+/* An event holding more registrations than seats: worth noticing, not an error. */
+.detail-grid dd.over-capacity { color: var(--warning); font-weight: 600; }
+/* The gateway's request id on an error page: present for reporting, not for
+   reading, so it recedes rather than competing with the message above it. */
+.error-state .reference { color: var(--text-soft); font-size: 0.9rem; margin-top: var(--space-3); }
+.error-state .reference code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); }

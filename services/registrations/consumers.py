@@ -4,7 +4,15 @@ Registered from the lifespan, never reached from a route.
 """
 
 from common.database import connect
-from common.messaging import Broker, publish
+from common.messaging import (
+    EVENT_CHANGED,
+    EVENT_CREATED,
+    EVENT_DELETED,
+    REGISTRATION_DELETED,
+    USER_DELETED,
+    Broker,
+    publish,
+)
 from common.replication import register_session_consumers
 
 
@@ -36,7 +44,7 @@ def apply_user_deleted(database_path: str, envelope: dict, outbox=None) -> None:
         for row in removed:
             publish(
                 connection,
-                type="RegistrationDeleted",
+                type=REGISTRATION_DELETED,
                 aggregate_id=str(row["id"]),
                 payload={"id": row["id"], "event_id": row["event_id"]},
             )
@@ -48,28 +56,40 @@ def apply_user_deleted(database_path: str, envelope: dict, outbox=None) -> None:
 
 
 def apply_event_upsert(database_path: str, envelope: dict) -> None:
-    """Record an event's capacity, whichever message brought it.
+    """Record an event's capacity and date, whichever message brought them.
 
-    EventCreated and EventCapacityChanged are handled by the same writer, and it
-    upserts the whole row, so a capacity change that overtakes its creation
-    leaves a usable replica rather than a half-written one. The version guard
-    makes a replay or a late message a no-op -- including a stale one arriving
-    after a delete, which must not bring the event back.
+    EventCreated and EventChanged are handled by the same writer, and it upserts
+    the whole row, so a change that overtakes its creation leaves a usable
+    replica rather than a half-written one -- which is also why the publisher
+    sends the whole projection every time rather than only the fields its PATCH
+    touched. The version guard makes a replay or a late message a no-op --
+    including a stale one arriving after a delete, which must not bring the
+    event back.
+
+    The date matters as much as the capacity here: a registration's own date is
+    projected from this column, so an event whose replica row carries no date
+    cannot be registered for yet.
     """
     payload = envelope["payload"]
     connection = connect(database_path)
     try:
         connection.execute(
             """
-            INSERT INTO event_replica (id, capacity, version, deleted)
-            VALUES (?, ?, ?, 0)
+            INSERT INTO event_replica (id, capacity, date, version, deleted)
+            VALUES (?, ?, ?, ?, 0)
             ON CONFLICT(id) DO UPDATE SET
                 capacity = excluded.capacity,
+                date = excluded.date,
                 version = excluded.version,
                 deleted = 0
             WHERE excluded.version > event_replica.version
             """,
-            (payload["id"], payload["capacity"], envelope["version"]),
+            (
+                payload["id"],
+                payload["capacity"],
+                payload.get("date"),
+                envelope["version"],
+            ),
         )
         connection.commit()
     finally:
@@ -80,8 +100,8 @@ def apply_event_deleted(database_path: str, envelope: dict, outbox=None) -> None
     """Tombstone the event and delete the registrations that pointed at it.
 
     A tombstone rather than a delete, for the same reason sessions use one: a
-    redelivered EventCapacityChanged must not recreate a replica row for an
-    event that no longer exists.
+    redelivered EventChanged must not recreate a replica row for an event that
+    no longer exists.
 
     No RegistrationDeleted is published here, unlike the user-deleted path: the
     event row is gone from the events service, so its count row is unreachable
@@ -112,13 +132,13 @@ def apply_event_deleted(database_path: str, envelope: dict, outbox=None) -> None
 def register(broker: Broker, database_path: str, outbox=None) -> None:
     register_session_consumers(broker, database_path)
     broker.subscribe(
-        "UserDeleted",
+        USER_DELETED,
         lambda envelope: apply_user_deleted(database_path, envelope, outbox),
     )
-    for event_type in ("EventCreated", "EventCapacityChanged"):
+    for event_type in (EVENT_CREATED, EVENT_CHANGED):
         broker.subscribe(
             event_type, lambda envelope: apply_event_upsert(database_path, envelope)
         )
     broker.subscribe(
-        "EventDeleted", lambda envelope: apply_event_deleted(database_path, envelope)
+        EVENT_DELETED, lambda envelope: apply_event_deleted(database_path, envelope)
     )

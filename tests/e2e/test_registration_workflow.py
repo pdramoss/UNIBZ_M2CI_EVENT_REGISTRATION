@@ -211,10 +211,8 @@ def test_client_can_register_for_an_event(registration_workflow: RegistrationWor
     }
     assert client_login.json()["role"] == "client"
 
-    registration_payload = {
-        "date": "2026-11-11",
-        "event_id": registration_workflow.event_id,
-    }
+    # No date: a registration's date is its event's, and the API derives it.
+    registration_payload = {"event_id": registration_workflow.event_id}
     create_response = api.post(
         "/api/v1/registrations",
         data=registration_payload,
@@ -228,9 +226,11 @@ def test_client_can_register_for_an_event(registration_workflow: RegistrationWor
     # count lives in the events service, the registration row lives in the
     # registrations service, and nothing but a message connects them.
     _available_seats_becomes(api, registration_workflow.event_id, 0)
+    # The date came back from the event, across two containers and two
+    # databases: the client never sent one.
     expected_registration = {
         "id": registration["id"],
-        "date": registration_payload["date"],
+        "date": event["date"],
         "user_id": client["id"],
         "event_id": event["id"],
     }

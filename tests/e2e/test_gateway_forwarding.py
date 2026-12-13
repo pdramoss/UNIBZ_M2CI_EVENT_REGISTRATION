@@ -125,6 +125,34 @@ def test_gateway_forwards_api_requests_unchanged():
             assert unowned.status == 404, unowned.text()
             assert "detail" in unowned.json()
 
+            # Every answer carries the id a user would quote when reporting a
+            # failure, the gateway's own error pages included -- which is what
+            # the "always" on its add_header is for. Only an end-to-end check
+            # can see this: nginx -t passes a config that forwards nothing.
+            minted = gateway.get("/health")
+            assert minted.status == 200
+            first = minted.headers.get("x-request-id")
+            assert first, "the gateway returned no request id"
+            second = gateway.get("/health").headers.get("x-request-id")
+            assert second and second != first, "the id is not per request"
+
+            # An inbound id is kept, not replaced: a page request passes through
+            # this gateway twice, and minting a fresh id on the inner hop would
+            # split one user-visible request into two unrelated ids.
+            supplied = f"e2e-{uuid4().hex[:12]}"
+            kept = gateway.get(
+                "/api/v1/nothing", headers={"X-Request-ID": supplied}
+            )
+            assert kept.headers.get("x-request-id") == supplied, kept.headers
+
+            # A value that could forge a field in the log line is ignored and
+            # replaced, since this id is trusted as a log key and nothing more.
+            hostile = gateway.get(
+                "/health", headers={"X-Request-ID": 'bad value" with spaces'}
+            )
+            returned = hostile.headers.get("x-request-id")
+            assert returned and returned != 'bad value" with spaces', returned
+
             missing = gateway.get("/api/v1/events/99999999")
             assert missing.status == 404, missing.text()
             assert "detail" in missing.json()

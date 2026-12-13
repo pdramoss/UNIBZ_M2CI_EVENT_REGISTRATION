@@ -6,7 +6,12 @@
 <div class="page-heading"><div><p class="eyebrow">{{ resource_name|upper }} DETAILS</p><h1>{{ record.get('name') or (resource_name ~ ' #' ~ record.get('id')) }}</h1></div></div>
 <dl class="detail-grid">
   {% for key, value in record.items() %}
-  <div><dt>{{ field_labels.get(key) or key|replace('_', ' ')|capitalize }}</dt><dd>{{ value }}</dd></div>
+  {# An overshoot of 0 is the normal case and says nothing, so it is only shown
+     when there is something to show -- and then it is marked, because it means
+     the event holds more registrations than seats. #}
+  {% if key != 'over_subscribed_by' or value %}
+  <div><dt>{{ field_labels.get(key) or key|replace('_', ' ')|capitalize }}</dt><dd{% if key == 'over_subscribed_by' %} class="over-capacity"{% endif %}>{{ value }}</dd></div>
+  {% endif %}
   {% endfor %}
 </dl>
 {% if can_modify %}

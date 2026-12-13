@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, Query, Response, status
 from common.api import reject_empty_or_null_patch, update_record
 from common.dependencies import ServiceContext
 from common.messages import APIMessageError
+from common.messaging import EVENT_CHANGED, EVENT_CREATED, EVENT_DELETED
 from common.models.Administrator import Administrator
 from services.events.schemas import EventCreate, EventPatch, EventRead
 
@@ -52,6 +53,7 @@ def make_routers(context: ServiceContext) -> tuple[APIRouter, ...]:
             capacity=row["capacity"],
             place=row["place"],
             available_seats=max(row["capacity"] - row["registered"], 0),
+            over_subscribed_by=max(row["registered"] - row["capacity"], 0),
         )
 
 
@@ -84,13 +86,19 @@ def make_routers(context: ServiceContext) -> tuple[APIRouter, ...]:
                 payload.place,
             ),
         )
-        # Only the capacity is replicated: it is the one field another service's
-        # rule depends on. Name, date, place and description stay here.
+        # Capacity and date are replicated: capacity because the registrations
+        # service enforces it, date because a registration's own date IS this
+        # date -- registrations derives it rather than taking it from a client.
+        # Name, place and description stay here; nothing else depends on them.
         context.outbox.publish(
             connection,
-            type="EventCreated",
+            type=EVENT_CREATED,
             aggregate_id=str(cursor.lastrowid),
-            payload={"id": cursor.lastrowid, "capacity": payload.capacity},
+            payload={
+                "id": cursor.lastrowid,
+                "capacity": payload.capacity,
+                "date": payload.date.isoformat(),
+            },
         )
         connection.commit()
         context.outbox.flush()
@@ -131,38 +139,35 @@ def make_routers(context: ServiceContext) -> tuple[APIRouter, ...]:
         # guard, which exists to drop stale messages, drops a fresh one and the
         # replica disagrees with this service permanently.
         connection.execute("BEGIN IMMEDIATE")
-        _get_event(connection, event_id)
+        current = _get_event(connection, event_id)
         if "date" in updates:
             updates["date"] = updates["date"].isoformat()
-        if "capacity" in updates:
-            # Advisory: this reads the replicated count, so lowering capacity can
-            # be allowed a moment after a registration that has not arrived yet.
-            # The rule that cannot be broken is the one in registrations.
-            registrations = connection.execute(
-                """
-                SELECT COALESCE(
-                    (
-                        SELECT registered FROM event_registration_counts
-                        WHERE event_id = ?
-                    ),
-                    0
-                )
-                """,
-                (event_id,),
-            ).fetchone()[0]
-            if updates["capacity"] < registrations:
-                raise APIMessageError(
-                    status_code=409,
-                    key="event_capacity_below_registrations",
-                )
-        if "capacity" in updates:
+        if "capacity" in updates or "date" in updates:
+            # Lowering capacity is never gated here. This service holds only the
+            # replicated, lagging count, so any check against it is unsound: a
+            # registration still in flight is invisible, and the counter is only
+            # signalled after that registration commits. registrations is the
+            # sole judge of capacity -- it keeps the limit and the rows in one
+            # file and checks them in one BEGIN IMMEDIATE. Lowering below the
+            # current count is accepted and resolves by attrition: nobody is
+            # evicted, and new bookings stay refused until COUNT(*) drops under
+            # the new limit.
+            #
+            # The whole replicated projection goes in every message, not just
+            # the fields this PATCH touched: the consumer is a single upsert, so
+            # a partial payload would blank the field the PATCH left alone.
+            #
             # Published before update_record, which is what commits: that way
-            # the message and the new capacity land in one transaction.
+            # the message and the new values land in one transaction.
             context.outbox.publish(
                 connection,
-                type="EventCapacityChanged",
+                type=EVENT_CHANGED,
                 aggregate_id=str(event_id),
-                payload={"id": event_id, "capacity": updates["capacity"]},
+                payload={
+                    "id": event_id,
+                    "capacity": updates.get("capacity", current["capacity"]),
+                    "date": updates.get("date", current["date"]),
+                },
             )
         update_record(
             connection,
@@ -188,7 +193,7 @@ def make_routers(context: ServiceContext) -> tuple[APIRouter, ...]:
         # the database boundary.
         context.outbox.publish(
             connection,
-            type="EventDeleted",
+            type=EVENT_DELETED,
             aggregate_id=str(event_id),
             payload={"id": event_id},
         )

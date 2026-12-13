@@ -14,11 +14,51 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 
 from common.database import connect
+from common.messaging import SESSION_ISSUED, SESSION_REVOKED
 
-#: How many services keep a session_replica, and therefore how many
-#: acknowledgements a logout must collect before it may report success. Adding a
-#: fourth service that resolves tokens means raising this.
-SESSION_CONSUMER_COUNT = 2
+#: The ``session_replica`` table, identical in every service that keeps one.
+#: It lives here because this module is the only code allowed to write it, so
+#: the definition and its writers stay together; each service named in
+#: SESSION_REPLICA_SERVICES interpolates this into its own SCHEMA.
+#:
+#: Nullable on purpose: the bootstrap administrator's session has no users row,
+#: so ``user_id`` is NULL for it, and a tombstone for a token this service has
+#: never seen carries nothing but the hash and ``revoked``.
+SESSION_REPLICA_SCHEMA = """CREATE TABLE IF NOT EXISTS session_replica (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER,
+    role TEXT,
+    username TEXT,
+    expires_at TEXT,
+    revoked INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS session_replica_expires_at
+    ON session_replica (expires_at);
+"""
+
+
+#: The services that keep a ``session_replica`` -- every service that resolves a
+#: bearer token without owning ``auth_sessions``. ``accounts`` is absent because
+#: it owns that table instead of replicating it.
+#:
+#: This is the fact; the count below is derived from it. Name a new service here
+#: and nowhere else: the count, and the test that pins it, both follow.
+SESSION_REPLICA_SERVICES = ("events", "registrations")
+
+#: How many acknowledgements a logout must collect before it may report success.
+#:
+#: One per *service*, not per container: ``run_consumers`` declares one durable
+#: queue per service, so scaling a service to several replicas still produces a
+#: single acknowledgement from it.
+#:
+#: Getting this too low fails **open** -- logout answers 204 while a replica
+#: still honours the token, which is the one thing this whole path exists to
+#: prevent -- and the in-process broker used by the unit suite cannot catch it,
+#: because it answers ``len(handlers) >= consumer_count`` and runs every handler
+#: regardless. ``test_session_replica_services_matches_the_awaited_count``
+#: guards it instead, by discovering which services actually subscribe.
+SESSION_CONSUMER_COUNT = len(SESSION_REPLICA_SERVICES)
 
 #: How long a tombstone for a token this service never saw is kept. A session
 #: lives 24 hours, so a revoke arriving for an unknown token can be forgotten
@@ -102,8 +142,8 @@ def prune_expired_sessions(connection: sqlite3.Connection) -> None:
 def register_session_consumers(broker, database_path: str) -> None:
     """Subscribe the two session handlers every non-accounts service needs."""
     broker.subscribe(
-        "SessionIssued", lambda envelope: apply_session_issued(database_path, envelope)
+        SESSION_ISSUED, lambda envelope: apply_session_issued(database_path, envelope)
     )
     broker.subscribe(
-        "SessionRevoked", lambda envelope: apply_session_revoked(database_path, envelope)
+        SESSION_REVOKED, lambda envelope: apply_session_revoked(database_path, envelope)
     )
