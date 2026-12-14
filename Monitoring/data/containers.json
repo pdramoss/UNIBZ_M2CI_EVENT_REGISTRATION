@@ -1,0 +1,214 @@
+{
+ "auth": {
+  "10": {
+   "accounts": {
+    "cpu_seconds": 15.02,
+    "memory_mib": 62.7
+   },
+   "events": {
+    "cpu_seconds": 1.48,
+    "memory_mib": 57.2
+   },
+   "gateway": {
+    "cpu_seconds": 0.17,
+    "memory_mib": 18.7
+   },
+   "rabbitmq": {
+    "cpu_seconds": 4.85,
+    "memory_mib": 255.3
+   },
+   "registrations": {
+    "cpu_seconds": 1.57,
+    "memory_mib": 60.2
+   },
+   "web": {
+    "cpu_seconds": 0.0,
+    "memory_mib": 38.7
+   }
+  },
+  "100": {
+   "accounts": {
+    "cpu_seconds": 21.94,
+    "memory_mib": 92.9
+   },
+   "events": {
+    "cpu_seconds": 1.99,
+    "memory_mib": 58.7
+   },
+   "gateway": {
+    "cpu_seconds": 0.23,
+    "memory_mib": 20.8
+   },
+   "rabbitmq": {
+    "cpu_seconds": 6.73,
+    "memory_mib": 257.9
+   },
+   "registrations": {
+    "cpu_seconds": 1.67,
+    "memory_mib": 60.4
+   },
+   "web": {
+    "cpu_seconds": 0.01,
+    "memory_mib": 38.7
+   }
+  },
+  "20": {
+   "accounts": {
+    "cpu_seconds": 17.42,
+    "memory_mib": 62.8
+   },
+   "events": {
+    "cpu_seconds": 2.05,
+    "memory_mib": 57.5
+   },
+   "gateway": {
+    "cpu_seconds": 0.23,
+    "memory_mib": 17.6
+   },
+   "rabbitmq": {
+    "cpu_seconds": 7.18,
+    "memory_mib": 256.5
+   },
+   "registrations": {
+    "cpu_seconds": 1.95,
+    "memory_mib": 59.9
+   },
+   "web": {
+    "cpu_seconds": 0.01,
+    "memory_mib": 38.7
+   }
+  },
+  "50": {
+   "accounts": {
+    "cpu_seconds": 18.26,
+    "memory_mib": 79.3
+   },
+   "events": {
+    "cpu_seconds": 1.85,
+    "memory_mib": 57.4
+   },
+   "gateway": {
+    "cpu_seconds": 0.31,
+    "memory_mib": 17.8
+   },
+   "rabbitmq": {
+    "cpu_seconds": 6.48,
+    "memory_mib": 257.0
+   },
+   "registrations": {
+    "cpu_seconds": 1.72,
+    "memory_mib": 59.6
+   },
+   "web": {
+    "cpu_seconds": 0.01,
+    "memory_mib": 38.7
+   }
+  }
+ },
+ "work": {
+  "10": {
+   "accounts": {
+    "cpu_seconds": 5.62,
+    "memory_mib": 51.7
+   },
+   "events": {
+    "cpu_seconds": 3.12,
+    "memory_mib": 54.1
+   },
+   "gateway": {
+    "cpu_seconds": 0.62,
+    "memory_mib": 18.5
+   },
+   "rabbitmq": {
+    "cpu_seconds": 5.5,
+    "memory_mib": 244.4
+   },
+   "registrations": {
+    "cpu_seconds": 4.52,
+    "memory_mib": 53.5
+   },
+   "web": {
+    "cpu_seconds": 0.01,
+    "memory_mib": 38.7
+   }
+  },
+  "100": {
+   "accounts": {
+    "cpu_seconds": 13.13,
+    "memory_mib": 56.4
+   },
+   "events": {
+    "cpu_seconds": 11.03,
+    "memory_mib": 59.1
+   },
+   "gateway": {
+    "cpu_seconds": 2.11,
+    "memory_mib": 20.4
+   },
+   "rabbitmq": {
+    "cpu_seconds": 6.52,
+    "memory_mib": 253.8
+   },
+   "registrations": {
+    "cpu_seconds": 18.96,
+    "memory_mib": 59.8
+   },
+   "web": {
+    "cpu_seconds": 0.0,
+    "memory_mib": 38.7
+   }
+  },
+  "20": {
+   "accounts": {
+    "cpu_seconds": 4.97,
+    "memory_mib": 53.2
+   },
+   "events": {
+    "cpu_seconds": 4.43,
+    "memory_mib": 55.7
+   },
+   "gateway": {
+    "cpu_seconds": 0.76,
+    "memory_mib": 18.0
+   },
+   "rabbitmq": {
+    "cpu_seconds": 5.63,
+    "memory_mib": 245.4
+   },
+   "registrations": {
+    "cpu_seconds": 5.84,
+    "memory_mib": 54.7
+   },
+   "web": {
+    "cpu_seconds": 0.0,
+    "memory_mib": 38.7
+   }
+  },
+  "50": {
+   "accounts": {
+    "cpu_seconds": 8.26,
+    "memory_mib": 53.7
+   },
+   "events": {
+    "cpu_seconds": 7.22,
+    "memory_mib": 57.2
+   },
+   "gateway": {
+    "cpu_seconds": 1.14,
+    "memory_mib": 19.6
+   },
+   "rabbitmq": {
+    "cpu_seconds": 5.33,
+    "memory_mib": 245.1
+   },
+   "registrations": {
+    "cpu_seconds": 8.06,
+    "memory_mib": 57.1
+   },
+   "web": {
+    "cpu_seconds": 0.01,
+    "memory_mib": 38.7
+   }
+  }
+ }
+}

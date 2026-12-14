@@ -46,6 +46,7 @@ jobs:
         -e GATEWAY_REGISTRATIONS_UPSTREAM=registrations:8000
         -e GATEWAY_WEB_UPSTREAM=web:5000
         -e GATEWAY_JAEGER_UPSTREAM=jaeger:16686
+        -e GATEWAY_CADVISOR_UPSTREAM=cadvisor:8080
         -e GATEWAY_TIMEOUT=15s
         -e NGINX_ENVSUBST_FILTER=GATEWAY_
     steps:

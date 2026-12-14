@@ -1,0 +1,12 @@
+# Notebook presentation of the performance and monitoring results.
+#
+# Deliberately NOT in requirements-dev.txt: all eight CI workflows install that
+# file, and none of them runs a notebook. Jupyter pulls a large dependency tree
+# that would slow every job for nothing.
+#
+#   python -m pip install -r Monitoring/requirements.txt
+#   jupyter lab Monitoring/results.ipynb
+jupyter>=1.1,<2.0
+ipykernel>=6.29,<7.0
+nbconvert>=7.16,<8.0
+matplotlib>=3.9,<4.0

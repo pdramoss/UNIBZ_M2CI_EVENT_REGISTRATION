@@ -1,0 +1,57 @@
+{
+ "endpoint_share": {
+  "accounts POST /api/v1/auth/login": {
+   "n": 828,
+   "percent_of_server_time": 18.9
+  },
+  "accounts POST /api/v1/auth/logout": {
+   "n": 791,
+   "percent_of_server_time": 81.0
+  },
+  "events GET /api/v1/events": {
+   "n": 201,
+   "percent_of_server_time": 0.0
+  },
+  "registrations DELETE /api/v1/registrations/{registration_id}": {
+   "n": 87,
+   "percent_of_server_time": 0.0
+  },
+  "registrations GET /api/v1/registrations": {
+   "n": 118,
+   "percent_of_server_time": 0.0
+  },
+  "registrations POST /api/v1/registrations": {
+   "n": 86,
+   "percent_of_server_time": 0.0
+  }
+ },
+ "phases": {
+  "lock_wait": {
+   "max_ms": 24885.6,
+   "p50_ms": 5832.6,
+   "p95_ms": 21903.1
+  },
+  "publish": {
+   "max_ms": 530.6,
+   "p50_ms": 510.1,
+   "p95_ms": 525.5
+  },
+  "replica_apply": {
+   "max_ms": 8.5,
+   "p50_ms": 3.0,
+   "p95_ms": 4.6
+  },
+  "total": {
+   "max_ms": 24892.6,
+   "p50_ms": 6292.8,
+   "p95_ms": 21987.1
+  }
+ },
+ "requests": 791,
+ "share_percent": {
+  "lock_wait": 97.6,
+  "publish": 2.4,
+  "replica_apply": 0.0
+ },
+ "source": "spans-20261214T152036Z-loadtest.jsonl"
+}

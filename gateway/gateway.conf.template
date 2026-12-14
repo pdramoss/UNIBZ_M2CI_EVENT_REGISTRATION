@@ -73,6 +73,9 @@ server {
     # a request asks for /jaeger, so a missing container is a 502 on that one
     # path rather than a configuration that will not load.
     set $tracing_ui ${GATEWAY_JAEGER_UPSTREAM};
+    # Same again for the container metrics UI, named whether or not the metrics
+    # profile is running, and for the same reason.
+    set $metrics_ui ${GATEWAY_CADVISOR_UPSTREAM};
 
     # Declared once here and inherited by every location below, so a routing rule
     # is one proxy_pass line and the proxy behaviour cannot drift between them.
@@ -164,6 +167,27 @@ server {
         error_page 502 503 504 = @tracing_unavailable;
     }
 
+    # --- container metrics ----------------------------------------------------
+    # Routed here rather than published on its own port, for the same reason as
+    # the tracing UI -- and with more at stake. This UI lists every container on
+    # the daemon, and publishing it would bind 0.0.0.0, putting that on the
+    # local network. Behind the gateway it inherits the 127.0.0.1 binding.
+    #
+    # No rewrite here, unlike /jaeger/. cAdvisor is told its own prefix with
+    # --url_base_prefix=/cadvisor, so it builds its asset URLs under /cadvisor
+    # itself and the prefix has to reach it intact. The exact-match redirect is
+    # still needed: without the trailing slash the page resolves its assets
+    # against the root.
+    location = /cadvisor {
+        return 302 /cadvisor/;
+    }
+
+    location /cadvisor/ {
+        proxy_pass http://$metrics_ui;
+        # Its own error page, for the same reason /jaeger/ has one.
+        error_page 502 503 504 = @metrics_unavailable;
+    }
+
     location / {
         proxy_pass http://$web_interface;
         # A browser is asking for a page here, so answer with a page, not JSON.
@@ -183,6 +207,11 @@ server {
     location @tracing_unavailable {
         default_type text/html;
         return 503 '<!doctype html><title>Tracing is not running</title><h1>Tracing is not running</h1><p>Start it with <code>docker compose --profile tracing up -d</code>.</p>';
+    }
+
+    location @metrics_unavailable {
+        default_type text/html;
+        return 503 '<!doctype html><title>Metrics are not running</title><h1>Metrics are not running</h1><p>Start them with <code>docker compose --profile metrics up -d</code>.</p>';
     }
 
     location @web_unavailable {

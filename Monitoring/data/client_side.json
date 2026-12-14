@@ -1,0 +1,334 @@
+{
+ "auth": {
+  "10": {
+   "failure_percent": 21.0,
+   "max_ms": 2881.2398749996646,
+   "p50_ms": 110.0,
+   "p95_ms": 2700.0,
+   "requests": {
+    "accounts: POST /auth/login": {
+     "failures": 0,
+     "max_ms": 118.79737500021292,
+     "n": 159,
+     "p50_ms": 85.0,
+     "p95_ms": 99.0,
+     "rps": 3.550304507609548
+    },
+    "accounts: POST /auth/logout": {
+     "failures": 65,
+     "max_ms": 2881.2398749996646,
+     "n": 151,
+     "p50_ms": 2300.0,
+     "p95_ms": 2800.0,
+     "rps": 3.371672834270703
+    }
+   },
+   "rps": 6.9
+  },
+  "100": {
+   "failure_percent": 27.5,
+   "max_ms": 15011.029166000299,
+   "p50_ms": 7700.0,
+   "p95_ms": 15000.0,
+   "requests": {
+    "accounts: POST /auth/login": {
+     "failures": 0,
+     "max_ms": 13402.695708000465,
+     "n": 253,
+     "p50_ms": 3900.0,
+     "p95_ms": 12000.0,
+     "rps": 5.6706378717996655
+    },
+    "accounts: POST /auth/logout": {
+     "failures": 116,
+     "max_ms": 15011.029166000299,
+     "n": 169,
+     "p50_ms": 13000.0,
+     "p95_ms": 15000.0,
+     "rps": 3.787896444008472
+    }
+   },
+   "rps": 9.5
+  },
+  "20": {
+   "failure_percent": 22.7,
+   "max_ms": 5482.311625000875,
+   "p50_ms": 96.0,
+   "p95_ms": 5000.0,
+   "requests": {
+    "accounts: POST /auth/login": {
+     "failures": 0,
+     "max_ms": 110.73754200151598,
+     "n": 186,
+     "p50_ms": 81.0,
+     "p95_ms": 96.0,
+     "rps": 4.144261375462042
+    },
+    "accounts: POST /auth/logout": {
+     "failures": 80,
+     "max_ms": 5482.311625000875,
+     "n": 166,
+     "p50_ms": 4700.0,
+     "p95_ms": 5200.0,
+     "rps": 3.698641872724188
+    }
+   },
+   "rps": 7.8
+  },
+  "50": {
+   "failure_percent": 21.4,
+   "max_ms": 12752.530833000492,
+   "p50_ms": 1700.0,
+   "p95_ms": 12000.0,
+   "requests": {
+    "accounts: POST /auth/login": {
+     "failures": 0,
+     "max_ms": 2358.958041999358,
+     "n": 209,
+     "p50_ms": 900.0,
+     "p95_ms": 2000.0,
+     "rps": 4.686327086462062
+    },
+    "accounts: POST /auth/logout": {
+     "failures": 80,
+     "max_ms": 12752.530833000492,
+     "n": 165,
+     "p50_ms": 11000.0,
+     "p95_ms": 12752.0,
+     "rps": 3.699731910364785
+    }
+   },
+   "rps": 8.4
+  }
+ },
+ "work": {
+  "10": {
+   "failure_percent": 0.0,
+   "max_ms": 100.36575000049197,
+   "p50_ms": 5.0,
+   "p95_ms": 11.0,
+   "requests": {
+    "accounts: GET /users/me": {
+     "failures": 0,
+     "max_ms": 10.309040999345598,
+     "n": 299,
+     "p50_ms": 5.0,
+     "p95_ms": 8.0,
+     "rps": 6.672572462142821
+    },
+    "accounts: POST /auth/login": {
+     "failures": 0,
+     "max_ms": 100.36575000049197,
+     "n": 10,
+     "p50_ms": 95.0,
+     "p95_ms": 100.0,
+     "rps": 0.22316295860009436
+    },
+    "events: GET /events": {
+     "failures": 0,
+     "max_ms": 12.912415999380755,
+     "n": 513,
+     "p50_ms": 4.0,
+     "p95_ms": 8.0,
+     "rps": 11.44825977618484
+    },
+    "registrations: DELETE /registrations/{id}": {
+     "failures": 0,
+     "max_ms": 20.358540999950492,
+     "n": 194,
+     "p50_ms": 6.0,
+     "p95_ms": 10.0,
+     "rps": 4.32936139684183
+    },
+    "registrations: GET /registrations": {
+     "failures": 0,
+     "max_ms": 59.40274999920803,
+     "n": 310,
+     "p50_ms": 5.0,
+     "p95_ms": 9.0,
+     "rps": 6.918051716602925
+    },
+    "registrations: POST /registrations": {
+     "failures": 0,
+     "max_ms": 27.852458000779734,
+     "n": 194,
+     "p50_ms": 8.0,
+     "p95_ms": 15.0,
+     "rps": 4.32936139684183
+    }
+   },
+   "rps": 33.9
+  },
+  "100": {
+   "failure_percent": 0.0,
+   "max_ms": 187.72804100080975,
+   "p50_ms": 3.0,
+   "p95_ms": 9.0,
+   "requests": {
+    "accounts: GET /users/me": {
+     "failures": 0,
+     "max_ms": 31.602749999365187,
+     "n": 3024,
+     "p50_ms": 2.0,
+     "p95_ms": 4.0,
+     "rps": 67.36161833560098
+    },
+    "accounts: POST /auth/login": {
+     "failures": 0,
+     "max_ms": 187.72804100080975,
+     "n": 100,
+     "p50_ms": 100.0,
+     "p95_ms": 150.0,
+     "rps": 2.2275667439021487
+    },
+    "events: GET /events": {
+     "failures": 0,
+     "max_ms": 29.646041999512818,
+     "n": 5111,
+     "p50_ms": 2.0,
+     "p95_ms": 5.0,
+     "rps": 113.85093628083882
+    },
+    "registrations: DELETE /registrations/{id}": {
+     "failures": 0,
+     "max_ms": 62.73937500009197,
+     "n": 2071,
+     "p50_ms": 4.0,
+     "p95_ms": 12.0,
+     "rps": 46.1329072662135
+    },
+    "registrations: GET /registrations": {
+     "failures": 0,
+     "max_ms": 58.48691699975461,
+     "n": 3067,
+     "p50_ms": 3.0,
+     "p95_ms": 7.0,
+     "rps": 68.3194720354789
+    },
+    "registrations: POST /registrations": {
+     "failures": 0,
+     "max_ms": 138.3582500002376,
+     "n": 2074,
+     "p50_ms": 5.0,
+     "p95_ms": 16.0,
+     "rps": 46.19973426853056
+    }
+   },
+   "rps": 344.1
+  },
+  "20": {
+   "failure_percent": 0.0,
+   "max_ms": 102.88199999922654,
+   "p50_ms": 4.0,
+   "p95_ms": 9.0,
+   "requests": {
+    "accounts: GET /users/me": {
+     "failures": 0,
+     "max_ms": 10.68512500023644,
+     "n": 597,
+     "p50_ms": 3.0,
+     "p95_ms": 6.0,
+     "rps": 13.334323794042763
+    },
+    "accounts: POST /auth/login": {
+     "failures": 0,
+     "max_ms": 102.88199999922654,
+     "n": 20,
+     "p50_ms": 85.0,
+     "p95_ms": 100.0,
+     "rps": 0.4467110148758045
+    },
+    "events: GET /events": {
+     "failures": 0,
+     "max_ms": 32.398166998973466,
+     "n": 1060,
+     "p50_ms": 3.0,
+     "p95_ms": 6.0,
+     "rps": 23.675683788417636
+    },
+    "registrations: DELETE /registrations/{id}": {
+     "failures": 0,
+     "max_ms": 23.56441699885181,
+     "n": 405,
+     "p50_ms": 5.0,
+     "p95_ms": 9.0,
+     "rps": 9.04589805123504
+    },
+    "registrations: GET /registrations": {
+     "failures": 0,
+     "max_ms": 57.861749999574386,
+     "n": 606,
+     "p50_ms": 4.0,
+     "p95_ms": 7.0,
+     "rps": 13.535343750736876
+    },
+    "registrations: POST /registrations": {
+     "failures": 0,
+     "max_ms": 60.8062079991214,
+     "n": 405,
+     "p50_ms": 7.0,
+     "p95_ms": 14.0,
+     "rps": 9.04589805123504
+    }
+   },
+   "rps": 69.1
+  },
+  "50": {
+   "failure_percent": 0.0,
+   "max_ms": 129.0579169999546,
+   "p50_ms": 3.0,
+   "p95_ms": 7.0,
+   "requests": {
+    "accounts: GET /users/me": {
+     "failures": 0,
+     "max_ms": 18.627417000971036,
+     "n": 1544,
+     "p50_ms": 3.0,
+     "p95_ms": 4.0,
+     "rps": 34.388040873094425
+    },
+    "accounts: POST /auth/login": {
+     "failures": 0,
+     "max_ms": 129.0579169999546,
+     "n": 50,
+     "p50_ms": 94.0,
+     "p95_ms": 120.0,
+     "rps": 1.113602359880001
+    },
+    "events: GET /events": {
+     "failures": 0,
+     "max_ms": 14.936042000044836,
+     "n": 2547,
+     "p50_ms": 2.0,
+     "p95_ms": 5.0,
+     "rps": 56.726904212287245
+    },
+    "registrations: DELETE /registrations/{id}": {
+     "failures": 0,
+     "max_ms": 33.080625000366126,
+     "n": 984,
+     "p50_ms": 5.0,
+     "p95_ms": 9.0,
+     "rps": 21.91569444243842
+    },
+    "registrations: GET /registrations": {
+     "failures": 0,
+     "max_ms": 57.24391700096021,
+     "n": 1581,
+     "p50_ms": 3.0,
+     "p95_ms": 6.0,
+     "rps": 35.21210661940563
+    },
+    "registrations: POST /registrations": {
+     "failures": 0,
+     "max_ms": 64.48662500042701,
+     "n": 984,
+     "p50_ms": 5.0,
+     "p95_ms": 13.0,
+     "rps": 21.91569444243842
+    }
+   },
+   "rps": 171.3
+  }
+ }
+}

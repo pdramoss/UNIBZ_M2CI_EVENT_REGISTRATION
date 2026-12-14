@@ -1,0 +1,177 @@
+{
+ "auth": {
+  "10": {
+   "accounts POST /api/v1/auth/login": {
+    "n": 159,
+    "p50_ms": 82.41,
+    "p95_ms": 93.73
+   },
+   "accounts POST /api/v1/auth/logout": {
+    "n": 159,
+    "p50_ms": 2279.4,
+    "p95_ms": 2782.91
+   }
+  },
+  "100": {
+   "accounts POST /api/v1/auth/login": {
+    "n": 262,
+    "p50_ms": 4076.13,
+    "p95_ms": 11929.15
+   },
+   "accounts POST /api/v1/auth/logout": {
+    "n": 196,
+    "p50_ms": 14048.47,
+    "p95_ms": 21957.17
+   }
+  },
+  "20": {
+   "accounts POST /api/v1/auth/login": {
+    "n": 186,
+    "p50_ms": 76.23,
+    "p95_ms": 91.32
+   },
+   "accounts POST /api/v1/auth/logout": {
+    "n": 185,
+    "p50_ms": 4755.34,
+    "p95_ms": 5168.69
+   }
+  },
+  "50": {
+   "accounts POST /api/v1/auth/login": {
+    "n": 214,
+    "p50_ms": 912.98,
+    "p95_ms": 1991.19
+   },
+   "accounts POST /api/v1/auth/logout": {
+    "n": 207,
+    "p50_ms": 11437.18,
+    "p95_ms": 12572.57
+   }
+  }
+ },
+ "work": {
+  "10": {
+   "accounts GET /api/v1/users/me": {
+    "n": 299,
+    "p50_ms": 2.28,
+    "p95_ms": 3.7
+   },
+   "accounts POST /api/v1/auth/login": {
+    "n": 10,
+    "p50_ms": 87.24,
+    "p95_ms": 92.86
+   },
+   "events GET /api/v1/events": {
+    "n": 513,
+    "p50_ms": 1.9,
+    "p95_ms": 3.54
+   },
+   "registrations DELETE /api/v1/registrations/{registration_id}": {
+    "n": 194,
+    "p50_ms": 4.37,
+    "p95_ms": 6.85
+   },
+   "registrations GET /api/v1/registrations": {
+    "n": 310,
+    "p50_ms": 2.4,
+    "p95_ms": 4.93
+   },
+   "registrations POST /api/v1/registrations": {
+    "n": 194,
+    "p50_ms": 5.86,
+    "p95_ms": 10.77
+   }
+  },
+  "100": {
+   "accounts GET /api/v1/users/me": {
+    "n": 1495,
+    "p50_ms": 1.07,
+    "p95_ms": 2.46
+   },
+   "events GET /api/v1/events": {
+    "n": 823,
+    "p50_ms": 1.01,
+    "p95_ms": 2.88
+   },
+   "registrations DELETE /api/v1/registrations/{registration_id}": {
+    "n": 423,
+    "p50_ms": 3.4,
+    "p95_ms": 11.55
+   },
+   "registrations GET /api/v1/registrations": {
+    "n": 650,
+    "p50_ms": 1.52,
+    "p95_ms": 4.69
+   },
+   "registrations POST /api/v1/registrations": {
+    "n": 423,
+    "p50_ms": 3.92,
+    "p95_ms": 13.84
+   }
+  },
+  "20": {
+   "accounts GET /api/v1/users/me": {
+    "n": 597,
+    "p50_ms": 1.55,
+    "p95_ms": 3.47
+   },
+   "accounts POST /api/v1/auth/login": {
+    "n": 20,
+    "p50_ms": 82.32,
+    "p95_ms": 93.76
+   },
+   "events GET /api/v1/events": {
+    "n": 832,
+    "p50_ms": 1.35,
+    "p95_ms": 3.16
+   },
+   "registrations DELETE /api/v1/registrations/{registration_id}": {
+    "n": 405,
+    "p50_ms": 3.74,
+    "p95_ms": 7.18
+   },
+   "registrations GET /api/v1/registrations": {
+    "n": 606,
+    "p50_ms": 1.7,
+    "p95_ms": 3.9
+   },
+   "registrations POST /api/v1/registrations": {
+    "n": 405,
+    "p50_ms": 4.7,
+    "p95_ms": 10.41
+   }
+  },
+  "50": {
+   "accounts GET /api/v1/users/me": {
+    "n": 1473,
+    "p50_ms": 1.13,
+    "p95_ms": 2.34
+   },
+   "accounts POST /api/v1/auth/login": {
+    "n": 18,
+    "p50_ms": 78.67,
+    "p95_ms": 100.96
+   },
+   "events GET /api/v1/events": {
+    "n": 878,
+    "p50_ms": 0.98,
+    "p95_ms": 2.29
+   },
+   "registrations DELETE /api/v1/registrations/{registration_id}": {
+    "n": 421,
+    "p50_ms": 3.4,
+    "p95_ms": 7.32
+   },
+   "registrations GET /api/v1/registrations": {
+    "n": 655,
+    "p50_ms": 1.23,
+    "p95_ms": 3.58
+   },
+   "registrations POST /api/v1/registrations": {
+    "n": 419,
+    "p50_ms": 3.47,
+    "p95_ms": 11.28
+   }
+  }
+ }
+}

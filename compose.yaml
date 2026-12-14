@@ -158,6 +158,8 @@ services:
       # ${GATEWAY_JAEGER_UPSTREAM} into the configuration, which nginx accepts
       # and then serves.
       GATEWAY_JAEGER_UPSTREAM: ${GATEWAY_JAEGER_UPSTREAM:-jaeger:16686}
+      # Likewise for the metrics profile.
+      GATEWAY_CADVISOR_UPSTREAM: ${GATEWAY_CADVISOR_UPSTREAM:-cadvisor:8080}
       GATEWAY_TIMEOUT: ${GATEWAY_TIMEOUT:-15s}
       # Restrict envsubst to GATEWAY_* so nginx's own $variables are preserved.
       NGINX_ENVSUBST_FILTER: GATEWAY_
@@ -253,6 +255,81 @@ services:
     # healthcheck that cannot fail is worse than none, and nothing waits on
     # this container: the exporters are fire-and-forget and the gateway
     # resolves it per request.
+
+  # Container resource metrics -- CPU, memory, network and disk per container --
+  # under their own profile, so an ordinary `docker compose up` never starts
+  # them:
+  #
+  #     docker compose --profile metrics up -d
+  #
+  # Then open http://127.0.0.1:9000/cadvisor/ -- through the gateway, because
+  # this publishes no port of its own either. That is not a stylistic choice
+  # here: `ports: "8080:8080"` binds 0.0.0.0, which would put an
+  # unauthenticated UI listing every container on the local network. Behind the
+  # gateway it inherits the 127.0.0.1 binding that the rest of the stack has.
+  #
+  # This is not connected to tracing and cannot be: metrics and traces are
+  # different signals, Jaeger stores no metrics, and cAdvisor emits no trace id
+  # or X-Request-ID, so there is no key on which the two could be joined.
+  cadvisor:
+    profiles:
+      - metrics
+    # ghcr.io/google/cadvisor is the path from v0.53.0 on; gcr.io/cadvisor/cadvisor
+    # is the older one. This tag has an arm64 image, so it runs natively here.
+    image: ghcr.io/google/cadvisor:v0.61.1
+    container_name: event-registration-cadvisor
+    restart: unless-stopped
+    command:
+      # cAdvisor builds its own asset URLs from this, which is why the gateway
+      # forwards /cadvisor/ unrewritten rather than stripping the prefix the
+      # way it must for the tracing UI.
+      - --url_base_prefix=/cadvisor
+      # Only containers, not every cgroup on the host.
+      - --docker_only=true
+      - --housekeeping_interval=10s
+    expose:
+      - "8080"
+    volumes:
+      # All read-only. The Docker socket is what gives the UI real container
+      # names instead of cgroup ids -- and it is the reason this container is
+      # profile-gated rather than part of the default stack: :ro restricts the
+      # mount, not the Docker API reachable through it, so this is
+      # root-equivalent access to the daemon.
+      #
+      # The socket is named as a single file rather than mounting the whole of
+      # /var/run, which is both narrower and the only thing that works on
+      # Docker Desktop: there the container would otherwise get the LinuxKit
+      # VM's /var/run, which holds no docker.sock at all.
+      - /:/rootfs:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # cAdvisor's docker factory talks to containerd, not only to dockerd, and
+      # without this it fails to register at all -- the UI then still shows
+      # machine and cgroup figures, but no container is ever named. Same class
+      # of access as the socket above, and the same reason for the profile.
+      - /run/containerd/containerd.sock:/run/containerd/containerd.sock:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Deliberately not `privileged`. Upstream documents that only for
+    # RHEL/CentOS/Fedora; on this Docker Desktop host every figure below is
+    # collected without it, and dropping all capabilities as well was verified
+    # to leave container discovery and the metrics intact.
+    #
+    # The image ships its own healthcheck, and it has to be replaced rather
+    # than inherited: /usr/bin/healthcheck.sh probes /healthz, but
+    # --url_base_prefix moved that to /cadvisor/healthz, so the stock probe
+    # 404s forever. Left alone it reports the container unhealthy while it is
+    # serving perfectly well, and `docker compose up --wait` then fails the
+    # whole stack on it.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/cadvisor/healthz"]
+      interval: 30s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
 
   # Splits an existing shared database into the three above. Under a profile, so
   # an ordinary `docker compose up` never starts it:

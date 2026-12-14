@@ -90,53 +90,22 @@ Each publisher writes its messages to an `outbox` table in the same transaction 
 
 Every database runs in WAL mode, set once at startup. Each service's request path and its consumer are two writers on one file, and under the default rollback journal a writer would block every reader for the length of its transaction — and the capacity check holds a write transaction.
 
-#### Distributed tracing
+#### Observability
 
-A request can touch three services and RabbitMQ, so there is an optional seventh container that makes one of those journeys visible as a single trace. It is behind a profile, and nothing exports anything unless an endpoint is set, so an ordinary `docker compose up` is unchanged:
+Two optional containers, each behind its own Compose profile and off by default:
+**Jaeger** for traces (`--profile tracing`) and **cAdvisor** for container
+metrics (`--profile metrics`). Both are reached through the gateway, so the
+stack keeps its single published port:
 
 ```sh
 OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318 \
-  docker compose --profile tracing up --build -d
+  docker compose --profile tracing up --build -d   # then /jaeger/
+docker compose --profile metrics up -d             # then /cadvisor/
 ```
 
-Both parts matter: without the variable the services install no provider and Jaeger's **Service** dropdown stays empty, without the profile there is no collector. Two traps:
-
-- **`docker compose restart` will not apply the variable.** Environment is fixed when a container is *created*, so re-run the line above — it recreates the changed containers in place.
-- **It is deliberately not in `.env`**, which would apply it to an ordinary `docker compose up` too and leave every container retry-exporting to a collector that is not running.
-
-Then open **`http://127.0.0.1:9000/jaeger/`** — through the gateway, because Jaeger publishes no port either. The trailing slash is required (`/jaeger` answers a 302 a browser follows and a bare `curl` does not). Services appear only once each has exported something: the three backends register from their own healthcheck polls, `web` after the first page request. The quickest check that exporting works at all:
-
-```sh
-curl -s http://127.0.0.1:9000/jaeger/api/v3/services
-# {"services":["events","registrations","accounts","web","jaeger"]}
-```
-
-Jaeger 2.x's query API is `/api/v3/...`; the v1 `/api/services` answers a plain-text 404 that reads like a broken gateway route and is not one. Searching for the `web` service and opening a `POST /login` trace shows the whole path in one place:
-
-```
-web            POST /login                        (the browser's request)
-web            POST                               (the call to the gateway)
-accounts       POST /api/v1/auth/login            (the API handler)
-accounts       publish SessionIssued              (the outbox)
-events         apply SessionIssued                (the replica write)
-registrations  apply SessionIssued                (the replica write)
-```
-
-That last pair is the part logs serve worst, and the reason for the work: the two replica writes happen after the request has already returned, on another container, out of another thread. A registration ends in `events apply RegistrationCreated`, the seat counter; a logout ends in both `apply SessionRevoked` spans — the revoked-everywhere promise made visible.
-
-Two page requests from the running stack:
-
-![Jaeger trace timeline for an event detail page, trace 8e250a2: web GET /<resource>/<int:record_id>, 8.3ms, 2 services, depth 4, 6 spans. A web span for the browser's request contains a second web span for the outbound call, 5.5ms, which contains an events span for GET /api/v1/events/{event_id} answering 200 in 2.8ms, followed by three short events http send spans of 28, 8 and 7 microseconds](github_repo_files/Event.png)
-
-![Jaeger trace timeline for the registrations list page, trace 75687a0: web GET /<resource>, 9.8ms, 2 services, depth 4, 6 spans. A web span for the browser's request contains a second web span for the outbound call, 7.3ms, which contains a registrations span for GET /api/v1/registrations answering 200 in 4.2ms, followed by three short registrations http send spans of 61, 11 and 6 microseconds](github_repo_files/Registration.png)
-
-Each shows the same nesting: an outer `web` span for the browser's request, an inner `web` span for the interface calling back out, and the service span inside that — the three-hop `browser → gateway → web → gateway → service` path, and why the interface's 10s timeout must expire inside the gateway's 15s. Both report **2 services**, not three: nginx is not instrumented and need not be, being what carries the `X-Request-ID` the spans are tagged with.
-
-Connecting a request to the consumer it eventually reaches takes one thing that is not standard instrumentation. The span that writes an outbox row has ended by the time the drainer thread publishes it, so there is no live context left to put in a message header; instead every `outbox` row carries a `traceparent` column, written in the same transaction as the message and read back by the consumer, which continues that trace rather than starting one of its own.
-
-Two properties are preserved deliberately. Spans leave through a batching processor that queues and drops rather than blocking, so **a read still succeeds with the collector stopped** — the same rule that keeps RabbitMQ off the read path. And `/health` does not mention Jaeger: it is a development aid, not a fourth upstream. With the profile stopped, `/jaeger/` answers a short HTML 503 rather than the API's JSON, because a browser asking for a page should not receive JSON.
-
-Traces are held in memory, which is right for a development aid and wrong for anything else: stopping the container discards them.
+Both URLs need the trailing slash. Setup, the traps worth knowing, the trace
+screenshots and why the two signals cannot be joined are in
+**[docs/observability.md](docs/observability.md)**.
 
 #### The gateway
 
@@ -191,21 +160,6 @@ docker compose push accounts events registrations web gateway
 
 `docker login` prompts for your Docker Hub credentials; do not put credentials in the Compose file or commit them to the project. Without `DOCKERHUB_USERNAME`, Compose uses the `local` namespace so local builds need no registry access.
 
-### Continuous integration
-
-Each service has its own pipeline, so they no longer wait on each other to go green:
-
-| Workflow | Runs | Triggered by |
-| --- | --- | --- |
-| `service-accounts.yml`, `service-events.yml`, `service-registrations.yml` | that service's image build and its unit tests | changes to that service or to `common/` |
-| `service-web.yml` | the web image build and the UI unit tests | changes to `web/` |
-| `service-gateway.yml` | the gateway image build, then `nginx -t` on the rendered config and a no-leftover-placeholder check — no Python, no pytest | changes to `gateway/` |
-| `shared.yml` | the cross-service contract, the `common/` foundation and the CLI | every push |
-| `e2e.yml` | the whole six-container stack | every push |
-| `lint.yml` | Ruff over the repository | every push |
-
-The per-service workflows are path filtered, so a change touching only one service leaves the others not merely passing but **not running**. That is deliberate; be aware of it before marking any of them a required check, since GitHub blocks on a skipped required check. `shared.yml` and `e2e.yml` are never filtered, because a change anywhere can break them. Each run publishes a summary on its Actions page, and the badges at the top of this file show the latest status on `main`.
-
 ### Locally
 
 ```sh
@@ -227,7 +181,7 @@ uvicorn services.events.main:app --port 8002 --reload
 
 Each service reads `DATABASE_PATH` for its own database file; Compose gives each one its own. A service started without it falls back to `data/event_registration.sqlite3`, which is useful only when running a single service by hand — start two that way and they would share a file, which the design does not allow.
 
-Each service is its own ASGI app, so running the back end locally means starting the ones you need, each on its own port, all sharing one database file:
+Each service is its own ASGI app, so running the back end locally means starting the ones you need, each on its own port. Give each one its own `DATABASE_PATH` — the fallback is a single shared file, and two services sharing one is precisely what the split forbids:
 
 ```sh
 uvicorn services.accounts.main:app      --port 8001 --reload
@@ -235,7 +189,7 @@ uvicorn services.events.main:app        --port 8002 --reload
 uvicorn services.registrations.main:app --port 8003 --reload
 ```
 
-Each serves only its own routes, and its Swagger page is at `/docs/<service>` — so the catalogue is at `http://127.0.0.1:8002/docs/events`. A session issued by `accounts` on 8001 is honoured by the other two, because all three read the same `auth_sessions` table.
+Each serves only its own routes, and its Swagger page is at `/docs/<service>` — so the catalogue is at `http://127.0.0.1:8002/docs/events`. A session issued by `accounts` on 8001 is **not** honoured by the other two when they are started this way. Only `accounts` owns `auth_sessions`; `events` and `registrations` resolve a token against their own `session_replica`, which is filled by a `SessionIssued` message over RabbitMQ. Without the broker nothing replicates, so cross-service auth needs Compose.
 
 **There is no all-in-one app.** The combined application was removed with the split, so no single local port serves every `/api/v1` path. The web interface reads exactly one setting for its back end, `GATEWAY_URL` (default `http://127.0.0.1:9000`), and holds no API address at all — which is the point: it cannot be pointed at one piece of the back end by accident. The gateway is nginx rather than Python, so it has no local non-container form. **To work on the interface, use Compose:**
 
@@ -246,6 +200,21 @@ docker compose up --build -d
 That gives the interface a real gateway on 9000, which is the deployed shape rather than a development shortcut.
 
 For the real arrangement, run all three with Compose and use `http://127.0.0.1:9000` for everything. After editing `gateway/gateway.conf.template`, apply it with `docker compose up -d --build gateway`. A plain `docker compose restart gateway` is **not** enough any more: the template is baked into the gateway's image, so it has to be rebuilt, not just restarted. Set `WEB_SECRET_KEY` to a stable random secret when running more than one UI worker or in a long-lived deployment; the local single-process development setup generates one when omitted.
+
+## Continuous integration
+
+Each service has its own pipeline, so they no longer wait on each other to go green:
+
+| Workflow | Runs | Triggered by |
+| --- | --- | --- |
+| `service-accounts.yml`, `service-events.yml`, `service-registrations.yml` | that service's image build and its unit tests | changes to that service or to `common/` |
+| `service-web.yml` | the web image build and the UI unit tests | changes to `web/` |
+| `service-gateway.yml` | the gateway image build, then `nginx -t` on the rendered config and a no-leftover-placeholder check — no Python, no pytest | changes to `gateway/` |
+| `shared.yml` | the cross-service contract, the `common/` foundation and the CLI | every push |
+| `e2e.yml` | the whole six-container stack | every push |
+| `lint.yml` | Ruff over the repository | every push |
+
+The per-service workflows are path filtered, so a change touching only one service leaves the others not merely passing but **not running**. That is deliberate; be aware of it before marking any of them a required check, since GitHub blocks on a skipped required check. `shared.yml` and `e2e.yml` are never filtered, because a change anywhere can break them. Each run publishes a summary on its Actions page, and the badges at the top of this file show the latest status on `main`.
 
 ## Use the web interface
 
@@ -308,6 +277,18 @@ python -m pip install -r requirements-dev.txt
 pytest
 ```
 
+### Load testing
+
+A Locust load test measures how many concurrent users the stack serves and which
+service degrades first. It is manual, not part of CI. Commands, four charts and
+the analysis are in **[docs/performance-testing.md](docs/performance-testing.md)**.
+
+Every path serves 100 users at ~344 requests/second with no failures — except
+logout, which is pinned near 8 requests/second at any level and starts failing
+at 10 users. Tracing shows why: every logout takes the same process-wide publish
+lock and holds it for the whole ~510 ms acknowledgement round trip, so they
+serialise at roughly two per second.
+
 ### Playwright end-to-end tests
 
 The Playwright tests use Python's `APIRequestContext` to exercise the documented API and submit forms to the Flask UI against a running Docker Compose stack. They create unique Client, event, and registration data, check responses and persisted state, then delete test records and revoke sessions. No browser installation is needed.
@@ -323,3 +304,13 @@ API_BASE_URL=http://127.0.0.1:9000 GATEWAY_BASE_URL=http://127.0.0.1:9000 python
 ```
 
 The E2E tests are skipped when `API_BASE_URL`, `ADMIN_USERNAME`, or `ADMIN_PASSWORD` is not set; `WEB_BASE_URL` defaults to `http://127.0.0.1:9000` and `GATEWAY_BASE_URL` falls back to `API_BASE_URL`. All of them now name the gateway, because it is the only published port: there is no address that reaches a single backend service from outside. Running `pytest` without those variables runs the ordinary unit tests and reports the E2E tests as skipped.
+
+## Documentation
+
+| Document | Covers |
+| --- | --- |
+| [testing-strategy.md](testing-strategy.md) | Fresh-checkout setup, every test command, and recorded results per run |
+| [docs/observability.md](docs/observability.md) | Jaeger tracing and cAdvisor container metrics: setup, traps, and why the two signals cannot be joined |
+| [docs/performance-testing.md](docs/performance-testing.md) | The Locust load test: commands, four charts, and which service degrades first |
+| [Monitoring/results.ipynb](Monitoring/results.ipynb) | Jupyter notebook: the performance and tracing results as six charts, with outputs committed so it renders on GitHub |
+| [Monitoring/README.md](Monitoring/README.md) | Exporting Jaeger's in-memory traces, and the span-level analysis of where request time goes |

@@ -227,10 +227,15 @@ __marimo__/
 graphify-out/
 .claude/
 .archify/
-docs/
+docs/superpowers/
 
 # FILES IA
 CLAUDE.md
 testing-strategy.md
-usability-evaluation.md
-skills-lock.json
+
+# Load-test output and seed (tests/performance)
+reports/
+tests/performance/seed.json
+
+# Raw Jaeger exports (Monitoring); the analysis in Monitoring/README.md is tracked
+Monitoring/traces/

@@ -1,0 +1,7 @@
+# Deliberately NOT folded into requirements-dev.txt.
+#
+# All seven CI workflows install requirements-dev.txt, and locust pulls in
+# gevent, Flask, pyzmq and their build chains. Adding it there would slow every
+# job in the project to buy nothing: no workflow runs a load test, by design.
+# Install this file only when you mean to run one.
+locust>=2.32,<3.0
