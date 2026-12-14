@@ -4,9 +4,13 @@
 [![End-to-end tests](https://github.com/pdramoss/UNIBZ_M2CI_EVENT_REGISTRATION/actions/workflows/e2e.yml/badge.svg)](https://github.com/pdramoss/UNIBZ_M2CI_EVENT_REGISTRATION/actions/workflows/e2e.yml)
 [![Lint](https://github.com/pdramoss/UNIBZ_M2CI_EVENT_REGISTRATION/actions/workflows/lint.yml/badge.svg)](https://github.com/pdramoss/UNIBZ_M2CI_EVENT_REGISTRATION/actions/workflows/lint.yml)
 
+An event registration system. The catalogue of events is public to read; **clients** sign up for an account to book a seat at one, and **administrators** create and edit the events and manage the accounts. Capacity is finite, so the one thing the system must never do is admit more bookings than an event has seats — which is what shapes the architecture below.
+
+It is built as three independently deployable services behind a single gateway: a database-per-service split in which no service may read another's database or call it over HTTP, and what each needs from the others arrives as a message and is kept as a local replica.
+
 ## Architecture
 
-![Target architecture, database per service: a browser and the command-line client reach an nginx gateway on 127.0.0.1:9000, the only published port, which routes to the Flask interface and to the accounts, events and registrations services. Each service owns its own SQLite database on its own volume -- accounts_data, events_data, registrations_data -- and accounts keeps no replicas while events and registrations keep two each. The three publish their outboxes to RabbitMQ, a sixth container with no published port, and consume sessions, counts and events back from it; the capacity check runs BEGIN IMMEDIATE against the registrations database](github_repo_files/arquitectura.jpeg)
+![Target architecture, database per service: a browser and the command-line client reach an nginx gateway on 127.0.0.1:9000, the only published port, which routes to the Flask interface and to the accounts, events and registrations services. Each service owns its own SQLite database on its own volume -- accounts_data, events_data, registrations_data -- and accounts keeps no replicas while events and registrations keep two each. The three publish their outboxes to RabbitMQ, a sixth container with no published port, and consume sessions, counts, events and user deletions back from it; the capacity check runs BEGIN IMMEDIATE against the registrations database](github_repo_files/arquitecturaServicio.webp)
 
 Six containers run under Docker Compose, and **each is built from its own folder and its own `Dockerfile` into its own image**. Only the gateway publishes a port — bound to `127.0.0.1:9000` — so everything else, RabbitMQ included, is reachable solely over the Compose network.
 
@@ -95,16 +99,19 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318 \
   docker compose --profile tracing up --build -d
 ```
 
-All three parts are load-bearing. Without the variable the services install no provider at all and the UI's **Service** dropdown stays empty; without the profile there is no collector to export to. **`docker compose restart` will not apply the variable** — a container's environment is fixed when it is *created*, so a stack already running untraced has to be brought up with the line above again, which recreates the changed containers in place. The variable is deliberately not in `.env`: it would then apply to an ordinary `docker compose up` too, putting every container into retry-export against a collector that is not running.
+Both parts matter: without the variable the services install no provider and Jaeger's **Service** dropdown stays empty, without the profile there is no collector. Two traps:
 
-Then open **`http://127.0.0.1:9000/jaeger/`** — through the gateway, because Jaeger publishes no port either. The trailing slash is required; `/jaeger` answers a 302 to it, which a browser follows and a bare `curl` does not. An idle stack shows nothing to search, and the four services appear only once each has exported something — the three backends register on their own, since their healthcheck polls of `/docs/<name>/openapi.json` are themselves traced, while `web` appears after the first page request. From the terminal the service list is one call, which is the quickest check that exporting works at all:
+- **`docker compose restart` will not apply the variable.** Environment is fixed when a container is *created*, so re-run the line above — it recreates the changed containers in place.
+- **It is deliberately not in `.env`**, which would apply it to an ordinary `docker compose up` too and leave every container retry-exporting to a collector that is not running.
+
+Then open **`http://127.0.0.1:9000/jaeger/`** — through the gateway, because Jaeger publishes no port either. The trailing slash is required (`/jaeger` answers a 302 a browser follows and a bare `curl` does not). Services appear only once each has exported something: the three backends register from their own healthcheck polls, `web` after the first page request. The quickest check that exporting works at all:
 
 ```sh
 curl -s http://127.0.0.1:9000/jaeger/api/v3/services
 # {"services":["events","registrations","accounts","web","jaeger"]}
 ```
 
-That is Jaeger 2.x's query API, so the path is `/api/v3/...`; the v1 `/api/services` answers a plain-text 404 that reads like a broken gateway route and is not one. Fetching traces from it rather than the UI needs both `query.start_time_min` and `query.start_time_max`, or it replies `400 invalid query: min and max start time are required`. Searching for the `web` service and opening a `POST /login` trace shows the whole path in one place:
+Jaeger 2.x's query API is `/api/v3/...`; the v1 `/api/services` answers a plain-text 404 that reads like a broken gateway route and is not one. Searching for the `web` service and opening a `POST /login` trace shows the whole path in one place:
 
 ```
 web            POST /login                        (the browser's request)
@@ -115,15 +122,15 @@ events         apply SessionIssued                (the replica write)
 registrations  apply SessionIssued                (the replica write)
 ```
 
-That last pair is the part logs serve worst, and the reason for the work: the two replica writes happen after the request has already returned, on another container, out of another thread. A registration shows the same shape ending in `events apply RegistrationCreated`, the seat counter; a logout ends in both `apply SessionRevoked` spans, which is the revoked-everywhere promise made visible.
+That last pair is the part logs serve worst, and the reason for the work: the two replica writes happen after the request has already returned, on another container, out of another thread. A registration ends in `events apply RegistrationCreated`, the seat counter; a logout ends in both `apply SessionRevoked` spans — the revoked-everywhere promise made visible.
 
-Two traces captured from the running stack, each a page the interface served:
+Two page requests from the running stack:
 
 ![Jaeger trace timeline for an event detail page, trace 8e250a2: web GET /<resource>/<int:record_id>, 8.3ms, 2 services, depth 4, 6 spans. A web span for the browser's request contains a second web span for the outbound call, 5.5ms, which contains an events span for GET /api/v1/events/{event_id} answering 200 in 2.8ms, followed by three short events http send spans of 28, 8 and 7 microseconds](github_repo_files/Event.png)
 
 ![Jaeger trace timeline for the registrations list page, trace 75687a0: web GET /<resource>, 9.8ms, 2 services, depth 4, 6 spans. A web span for the browser's request contains a second web span for the outbound call, 7.3ms, which contains a registrations span for GET /api/v1/registrations answering 200 in 4.2ms, followed by three short registrations http send spans of 61, 11 and 6 microseconds](github_repo_files/Registration.png)
 
-Both show the nesting that makes the split legible: the outer `web` span is the browser's request, the inner `web` span is the interface calling back out, and the service span inside it is the back end answering. That is the three-hop path — `browser → gateway → web → gateway → service` — and it is also why the timeout budgets have to be ordered, since the interface's 10s has to expire inside the gateway's 15s rather than alongside it. The gateway itself contributes no span, which is why each trace reports **2 services** rather than three: nginx is not instrumented, and it does not need to be, because it is the one component that carries the `X-Request-ID` the spans are tagged with.
+Each shows the same nesting: an outer `web` span for the browser's request, an inner `web` span for the interface calling back out, and the service span inside that — the three-hop `browser → gateway → web → gateway → service` path, and why the interface's 10s timeout must expire inside the gateway's 15s. Both report **2 services**, not three: nginx is not instrumented and need not be, being what carries the `X-Request-ID` the spans are tagged with.
 
 Connecting a request to the consumer it eventually reaches takes one thing that is not standard instrumentation. The span that writes an outbox row has ended by the time the drainer thread publishes it, so there is no live context left to put in a message header; instead every `outbox` row carries a `traceparent` column, written in the same transaction as the message and read back by the consumer, which continues that trace rather than starting one of its own.
 
@@ -168,19 +175,9 @@ Note the gateway's context: `./gateway`, not `.`. It needs nothing from `common/
 
 There is no combined image. Nothing builds all three services into one artifact any more, which is the point of the split.
 
-### Architectures
-
-A plain `docker build` or `docker compose build` produces an image for the architecture of the machine that builds it. On an Apple Silicon Mac that is `linux/arm64`, which runs natively in Docker Desktop's Apple Virtualization framework VM; on a typical x86 server or CI runner it is `linux/amd64`. To build one service for both locally:
-
-```sh
-docker buildx build --platform linux/amd64,linux/arm64 \
-  -f services/accounts/Dockerfile -t unibz-m2ci-accounts:multiarch .
-docker image ls --tree | grep -A2 multiarch
-```
-
 ### Publishing
 
-**This project publishes no images.** The `Publish Docker image` workflow was removed along with the single combined image it pushed, so there is no `v*` tag release path and the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` secrets are unused. The service boundaries are still moving; publishing is deferred until they settle, at which point each service gets its own tag.
+**This project publishes no images.** The `Publish Docker image` workflow was removed along with the single combined image it pushed, so there is no `v*` tag release path and the `DOCKERHUB_*` secrets are unused. The service boundaries are still moving; publishing is deferred until they settle, at which point each service gets its own tag. A build also produces an image for the architecture of the machine that builds it — `linux/arm64` on an Apple Silicon Mac, `linux/amd64` on a typical CI runner — and nothing here needs a multi-architecture manifest while nothing is published.
 
 To push by hand in the meantime, set a namespace and use Compose:
 
