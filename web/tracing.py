@@ -77,6 +77,30 @@ def instrument(app) -> None:
         URLLibInstrumentor().instrument()
 
 
+def record_request_id(request_id: str) -> None:
+    """Tag the current span with the gateway's request id.
+
+    The interface shows this id to the user -- ``error.html`` prints it as a
+    reference -- so it is the one string someone can quote after a page failed.
+    Putting it on the span too is what lets a quoted id find the trace, rather
+    than leaving two correlation schemes that cannot be joined.
+
+    A page request passes through the gateway twice, so its spans and the
+    service's spans already share a trace; this makes the UI's own span
+    searchable by the same key the back end's spans already carry.
+
+    Guarded on the module global so the default untraced path imports nothing,
+    and an empty id is not recorded: the interface never mints one, and an empty
+    attribute would read as an id rather than as its absence.
+    """
+    if _PROVIDER is None or not request_id:
+        return
+
+    from opentelemetry import trace
+
+    trace.get_current_span().set_attribute("app.request.id", request_id)
+
+
 def shutdown_tracing() -> None:
     """Flush whatever is still queued, then stop exporting."""
     global _PROVIDER

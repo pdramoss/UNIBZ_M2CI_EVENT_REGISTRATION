@@ -5,7 +5,9 @@ spent.
 
 **[results.ipynb](results.ipynb) presents all of this visually** — six charts
 over the committed dataset in `data/`, with outputs saved so it renders on
-GitHub without being run.
+GitHub without being run. Its section 6 adds a resilience experiment from
+18 December 2026 (one service stopped, then restored) and carries no chart,
+because nothing there is a percentile.
 
 Jaeger here stores traces **in memory**, so `docker compose down`, a restart, or
 simple eviction destroys them. These scripts pull the spans out to a file that
@@ -45,6 +47,12 @@ slow"; it cannot answer "which part of the request consumed the time".
 From `spans-20261214T152036Z-loadtest.jsonl`: 14,619 spans across 2,111 traces,
 captured after the Locust runs described in
 [../docs/performance-testing.md](../docs/performance-testing.md).
+
+**This is pre-fix evidence.** The broker now dispatches publishes to eight
+dedicated workers, each using its own Pika connection and channel. That removes
+the shared-channel serialization while keeping logout synchronous and requiring
+both replica acknowledgements. The committed traces and figures have not yet
+been regenerated, so they describe the earlier implementation.
 
 ### Where the time goes
 
@@ -86,17 +94,16 @@ notebook and `data/logout_breakdown.json` both use the per-request share.)
 
 ### Root cause
 
-`RabbitMQBroker.publish_and_await` in `common/messaging.py:595` holds a
-**single process-wide mutex** across both the publish and the acknowledgement
-wait:
+In the implementation captured by these traces,
+`RabbitMQBroker.publish_and_await` held a **single process-wide mutex** across
+both the publish and the acknowledgement wait:
 
 ```python
 with self._publish_lock, producer_span(...):
 ```
 
-`self._publish_lock` is one `threading.Lock()` per process
-(`common/messaging.py:510`). Every logout in a service must therefore take the
-same lock and hold it for the whole ~510 ms round trip, so logouts are
+That lock was one `threading.Lock()` per process. Every logout therefore had to
+take it and hold it for the whole ~510 ms round trip, so logouts were
 **serialised at roughly two per second** no matter how many users or cores are
 available. That is why measured logout throughput is flat at every concurrency
 level — adding users adds only queue depth.
@@ -115,14 +122,21 @@ Login shows the same signature at p95 (10.4 s) with no child spans at all. Its
 p50 of 93 ms is the expected cost of PBKDF2-SHA256 at 600,000 iterations; the
 p95 is contention behind the same saturated service.
 
-### What would change it
+### Change since the measurement
 
-The lock protects one `pika` channel, which is not thread-safe — so the fix is
-a channel per thread, or a connection pool, rather than removing the lock. Both
-are design changes, not tuning. Narrower alternatives: publish under the lock
-but wait for the acknowledgement outside it, or make revocation asynchronous
-and give up the revoked-everywhere-at-once guarantee that the wait exists to
-provide.
+The lock protecting that shared channel has been replaced by a bounded pool of
+eight dedicated publisher threads. Each thread owns and reuses its own Pika
+connection, and `close()` shuts them down with the service. This allows
+concurrent publish-and-acknowledge waits without changing the logout guarantee.
+The auth profile was rerun on 18 December 2026 and the gain is real: throughput
+at 100 users went 9.5 -> 31.8 requests/second and the 21-27% failure rate went to
+**zero**. The ceiling moved rather than disappeared, to about 16 logouts/second,
+and it is arithmetic — `_publish_and_await` polls for replies in 250 ms steps and
+needs two acknowledgements, so each logout holds its worker for ~500 ms, and
+eight workers divided by that is the measured rate. Figures are in
+[../docs/performance-testing.md](../docs/performance-testing.md); **the dataset
+committed in `data/` is still the pre-fix baseline**, so the charts above have
+not moved.
 
 ### A reporting gap worth fixing
 

@@ -1,0 +1,47 @@
+{
+  "envelope": [
+    "aggregate_id",
+    "message_id",
+    "occurred_at",
+    "payload",
+    "traceparent",
+    "type",
+    "version"
+  ],
+  "payloads": {
+    "EventChanged": {
+      "capacity": "int",
+      "date": "str",
+      "id": "int"
+    },
+    "EventCreated": {
+      "capacity": "int",
+      "date": "str",
+      "id": "int"
+    },
+    "EventDeleted": {
+      "id": "int"
+    },
+    "RegistrationCreated": {
+      "event_id": "int",
+      "id": "int"
+    },
+    "RegistrationDeleted": {
+      "event_id": "int",
+      "id": "int"
+    },
+    "SessionIssued": {
+      "expires_at": "str",
+      "role": "str",
+      "token_hash": "str",
+      "user_id": "int|null",
+      "username": "str"
+    },
+    "SessionRevoked": {
+      "token_hash": "str"
+    },
+    "UserDeleted": {
+      "id": "int"
+    }
+  }
+}

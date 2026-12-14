@@ -84,7 +84,12 @@ def make_lifespan(
                 drainer.stop()
             if thread is not None:
                 thread.join(timeout=5)
-            shutdown_tracing()
+            close_broker = getattr(broker, "close", None)
+            try:
+                if callable(close_broker):
+                    close_broker()
+            finally:
+                shutdown_tracing()
 
     return lifespan
 

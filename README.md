@@ -283,11 +283,13 @@ A Locust load test measures how many concurrent users the stack serves and which
 service degrades first. It is manual, not part of CI. Commands, four charts and
 the analysis are in **[docs/performance-testing.md](docs/performance-testing.md)**.
 
-Every path serves 100 users at ~344 requests/second with no failures — except
-logout, which is pinned near 8 requests/second at any level and starts failing
-at 10 users. Tracing shows why: every logout takes the same process-wide publish
-lock and holds it for the whole ~510 ms acknowledgement round trip, so they
-serialise at roughly two per second.
+Every path serves 100 users at ~339 requests/second with no failures, and since
+the publisher-pool fix logout no longer fails at all — it is the only operation
+with a ceiling, about **16 logouts/second**. Tracing shows why: each one waits
+out two 250 ms acknowledgement polls, and eight publisher workers divided by that
+half-second is exactly the measured rate. Before the fix all logouts shared one
+publish lock, serialising at roughly two per second and failing 21–27% of the
+time.
 
 ### Playwright end-to-end tests
 

@@ -594,6 +594,58 @@ def test_the_interface_names_itself_in_its_traces(tmp_path, monkeypatch):
         tracing.shutdown_tracing()
 
 
+def test_the_interface_puts_the_gateway_request_id_on_its_own_span(
+    web_client, monkeypatch
+):
+    """The id a user is shown has to be searchable in the traces too.
+
+    Every service records it as ``app.request.id``; the interface did not, so a
+    quoted id found the service span of a page request but never the UI span
+    that started it. Since a page passes through the gateway twice, both belong
+    to one trace, and tagging only one end made the trace reachable by luck.
+
+    Watches the call rather than the tracer provider, which OpenTelemetry allows
+    to be set only once per interpreter -- the same approach the back end's
+    equivalent test takes.
+    """
+    from web import app as web_app
+
+    recorded: list[str] = []
+    monkeypatch.setattr(web_app, "record_request_id", recorded.append)
+
+    with patch("web.app.APIClient.request", return_value=[]):
+        web_client.get("/events", headers={"X-Request-ID": "gateway-minted-id"})
+
+    assert recorded == ["gateway-minted-id"]
+
+    # A redirect is what every successful form post answers with, and is the
+    # request someone is most likely to come back asking about. A context
+    # processor would never run for it.
+    recorded.clear()
+    response = web_client.post(
+        "/logout",
+        data={},
+        headers={"X-Request-ID": "redirect-id"},
+        follow_redirects=False,
+    )
+    assert response.status_code in (302, 303)
+    assert recorded == ["redirect-id"]
+
+    # Reached without the gateway there is no id, and none is invented.
+    recorded.clear()
+    with patch("web.app.APIClient.request", return_value=[]):
+        web_client.get("/events")
+    assert recorded == [""]
+
+
+def test_recording_a_request_id_is_free_when_tracing_is_off(monkeypatch):
+    """The default path installs no provider, so this must do nothing at all."""
+    from web import tracing
+
+    monkeypatch.setattr(tracing, "_PROVIDER", None)
+    tracing.record_request_id("some-id")  # must not raise, and must not import
+
+
 def test_the_interface_does_not_import_the_backend_foundation():
     """web/ must stay independent of common/.
 

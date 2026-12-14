@@ -31,7 +31,10 @@ import urllib.request
 
 BASE = os.environ.get("API_BASE_URL", "http://127.0.0.1:9000")
 OUT = pathlib.Path(os.environ.get("PERF_REPORT_DIR", "reports/perf"))
-SERVICES = ("accounts", "events", "registrations")
+# ``web`` is queried too, not only the three services: a page that renders
+# without calling the API -- the login form, for one -- appears in no trace
+# that involves a service, so without it those spans are simply missing.
+SERVICES = ("accounts", "events", "registrations", "web")
 
 
 def _get(path: str):

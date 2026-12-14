@@ -6,6 +6,8 @@ state change it describes, so a crash cannot publish a change that was rolled
 back, and a redelivery cannot duplicate one that was already applied.
 """
 
+import json
+import pathlib
 import sqlite3
 from contextlib import ExitStack
 
@@ -679,8 +681,17 @@ def _broker(url="amqp://guest:guest@rabbitmq:5672/"):
     return RabbitMQBroker(url)
 
 
-def test_publish_asks_for_a_persistent_message_on_a_confirmed_channel(fake_pika):
+@pytest.fixture
+def rabbitmq_broker(fake_pika):
     broker = _broker()
+    yield broker
+    broker.close()
+
+
+def test_publish_asks_for_a_persistent_message_on_a_confirmed_channel(
+    fake_pika, rabbitmq_broker
+):
+    broker = rabbitmq_broker
     broker.publish(
         {"message_id": "m1", "type": "SessionIssued", "payload": {"a": 1}}
     )
@@ -699,8 +710,10 @@ def test_publish_asks_for_a_persistent_message_on_a_confirmed_channel(fake_pika)
     assert published["properties"].kwargs["delivery_mode"] == 2
 
 
-def test_publish_and_await_returns_false_when_nobody_replies(fake_pika):
-    broker = _broker()
+def test_publish_and_await_returns_false_when_nobody_replies(
+    fake_pika, rabbitmq_broker
+):
+    broker = rabbitmq_broker
 
     delivered = broker.publish_and_await(
         {"message_id": "m2", "type": "SessionRevoked", "payload": {}},
@@ -715,31 +728,35 @@ def test_publish_and_await_returns_false_when_nobody_replies(fake_pika):
     )
 
 
-def test_publish_and_await_counts_only_its_own_correlation_id(fake_pika):
-    broker = _broker()
-    # Prime one reply belonging to a different call, then the real one.
-    connection = fake_pika.BlockingConnection(None)
-    fake_pika.connections.remove(connection)
-
+def test_publish_and_await_counts_only_its_own_correlation_id(
+    fake_pika, monkeypatch, rabbitmq_broker
+):
+    broker = rabbitmq_broker
     envelope = {"message_id": "m3", "type": "SessionRevoked", "payload": {}}
 
-    def arrange(channel):
+    publish_and_await = broker._publish_and_await
+
+    def arrange(envelope, consumer_count, timeout_seconds):
+        channel = broker._channel()
         channel.replies = [
             (_Method("reply"), _Properties(correlation_id="someone-else"), b""),
             (_Method("reply"), _Properties(correlation_id="m3"), b""),
         ]
+        return publish_and_await(envelope, consumer_count, timeout_seconds)
 
-    # Build the channel first, then seed its replies.
-    broker._channel()
-    arrange(fake_pika.connections[0].channels[0])
+    monkeypatch.setattr(broker, "_publish_and_await", arrange)
 
     assert broker.publish_and_await(envelope, 1, timeout_seconds=1.0) is True
 
 
-def test_a_failed_publish_does_not_leak_the_dead_connection(fake_pika):
+def test_a_failed_publish_does_not_leak_the_dead_connection(
+    fake_pika, monkeypatch, rabbitmq_broker
+):
     from common.messaging import BrokerUnavailable
+    import common.messaging
 
-    broker = _broker()
+    monkeypatch.setattr(common.messaging, "PUBLISHER_WORKER_COUNT", 1)
+    broker = rabbitmq_broker
     broker.publish({"message_id": "m4", "type": "X", "payload": {}})
     first = fake_pika.connections[0]
     first.channels[0].fail_on_publish = True
@@ -752,6 +769,37 @@ def test_a_failed_publish_does_not_leak_the_dead_connection(fake_pika):
     broker.publish({"message_id": "m6", "type": "X", "payload": {}})
     assert first.closed is True, "the dead connection was leaked"
     assert len(fake_pika.connections) == 2
+
+
+def test_publisher_workers_use_separate_channels_concurrently(
+    fake_pika, monkeypatch, rabbitmq_broker
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    rendezvous = Barrier(2)
+    original_publish = _Channel.basic_publish
+
+    def wait_for_peer(self, *args, **kwargs):
+        rendezvous.wait(timeout=2)
+        original_publish(self, *args, **kwargs)
+
+    monkeypatch.setattr(_Channel, "basic_publish", wait_for_peer)
+    with ThreadPoolExecutor(max_workers=2) as clients:
+        results = [
+            clients.submit(
+                rabbitmq_broker.publish,
+                {"message_id": f"m{index}", "type": "SessionIssued", "payload": {}},
+            )
+            for index in range(2)
+        ]
+        for result in results:
+            result.result(timeout=3)
+
+    assert len(fake_pika.connections) == 2
+    assert all(len(connection.channels) == 1 for connection in fake_pika.connections)
+    rabbitmq_broker.close()
+    assert all(connection.closed for connection in fake_pika.connections)
 
 
 def test_run_consumers_binds_only_the_subscribed_types(fake_pika):
@@ -996,6 +1044,201 @@ def test_message_types_are_named_once_and_every_one_has_both_ends():
     unused = set(MESSAGE_TYPES) - published - subscribed
     assert not unused, f"in MESSAGE_TYPES but neither published nor consumed: {sorted(unused)}"
 
+
+MESSAGE_CONTRACT_FILE = pathlib.Path(__file__).with_name("message_contracts.json")
+
+
+class _RecordingBroker(InProcessBroker):
+    """Delivers as usual and keeps every envelope it was handed.
+
+    ``publish_and_await`` delegates to ``publish``, so recording there alone
+    catches both paths exactly once.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.published: list[dict] = []
+
+    def publish(self, envelope: dict) -> None:
+        self.published.append(envelope)
+        super().publish(envelope)
+
+
+def _field_types(payload: dict) -> dict[str, set[str]]:
+    """The payload's shape: field names, and the JSON type of each value.
+
+    A type is a *set* because one field is legitimately nullable:
+    ``SessionIssued.user_id`` is null for the bootstrap administrator, which has
+    no users row, and an int for everyone else. Recording that union is the
+    point -- a consumer has to handle both, so the contract has to say both.
+    """
+    return {
+        key: {"null" if value is None else type(value).__name__}
+        for key, value in sorted(payload.items())
+    }
+
+
+def _publish_one_of_every_message_type(database_paths) -> list[dict]:
+    """Drive the real routes until each of the eight types has been published.
+
+    Every envelope here is produced by the service that owns the change, not
+    assembled by the test, which is the whole point: a hand-written payload
+    would pin what the test says rather than what the publisher sends.
+    """
+    broker = _RecordingBroker()
+    with ExitStack() as stack:
+        clients = {
+            name: stack.enter_context(
+                TestClient(build_service_app(name, database_paths[name], broker=broker))
+            )
+            for name in ("accounts", "events", "registrations")
+        }
+        api = ServiceRouter(clients)
+
+        admin = login(api, "test-admin", "test-admin-password")  # SessionIssued
+        user = create_user(api, "contract-client")
+        client_token = login(api, "contract-client", "test-password")
+
+        event = api.post(
+            "/api/v1/events",
+            json={
+                "name": "Contract",
+                "date": "2027-03-01",
+                "description": "Pins the wire format",
+                "capacity": 3,
+                "place": "Room 1",
+            },
+            headers=bearer_headers(admin),
+        )
+        assert event.status_code == 201, event.text
+        event_id = event.json()["id"]  # EventCreated
+
+        changed = api.patch(
+            f"/api/v1/events/{event_id}",
+            json={"capacity": 5},
+            headers=bearer_headers(admin),
+        )
+        assert changed.status_code == 200, changed.text  # EventChanged
+
+        registration = api.post(
+            "/api/v1/registrations",
+            json={"event_id": event_id},
+            headers=bearer_headers(client_token),
+        )
+        assert registration.status_code == 201, registration.text  # RegistrationCreated
+
+        released = api.delete(
+            f"/api/v1/registrations/{registration.json()['id']}",
+            headers=bearer_headers(client_token),
+        )
+        assert released.status_code == 204  # RegistrationDeleted
+
+        removed = api.delete(
+            f"/api/v1/events/{event_id}", headers=bearer_headers(admin)
+        )
+        assert removed.status_code == 204  # EventDeleted
+
+        logout = api.post(
+            "/api/v1/auth/logout", headers=bearer_headers(client_token)
+        )
+        assert logout.status_code == 204  # SessionRevoked
+
+        deleted_user = api.delete(
+            f"/api/v1/users/{user['id']}", headers=bearer_headers(admin)
+        )
+        assert deleted_user.status_code == 204  # UserDeleted
+
+    return broker.published
+
+
+def _observed_contract(database_paths) -> dict:
+    """What the publishers actually put on the wire, in the committed shape."""
+    published = _publish_one_of_every_message_type(database_paths)
+    assert published, "nothing was published"
+
+    envelope_keys = {tuple(sorted(envelope)) for envelope in published}
+    assert len(envelope_keys) == 1, f"envelopes disagree on their own keys: {envelope_keys}"
+
+    payloads: dict[str, dict[str, set[str]]] = {}
+    for envelope in published:
+        shape = _field_types(envelope["payload"])
+        known = payloads.setdefault(envelope["type"], shape)
+        # The field *set* must not vary: every payload carries the whole
+        # projection, so a key present in one message and missing from the next
+        # would leave the consumer's upsert blanking a column.
+        assert known.keys() == shape.keys(), (
+            f"two {envelope['type']} messages carry different fields: "
+            f"{sorted(known)} vs {sorted(shape)}"
+        )
+        for key, types in shape.items():
+            known[key] |= types
+    return {
+        "envelope": sorted(envelope_keys.pop()),
+        "payloads": {
+            message_type: {
+                field: "|".join(sorted(types)) for field, types in sorted(shape.items())
+            }
+            for message_type, shape in sorted(payloads.items())
+        },
+    }
+
+
+def test_every_message_payload_matches_the_committed_contract(service_databases):
+    """The wire format is pinned against a fixture, not against the other end.
+
+    The suite that already exists proves publisher and consumer agree -- but it
+    proves it by running them in **one interpreter at one version**. Rename a
+    payload field in ``services/events/routes.py``, fix
+    ``services/registrations/consumers.py`` in the same commit, and the two ends
+    were never apart. A deployment is exactly where they are: five
+    independently built images, nothing making them roll out together, so for
+    some window an old consumer reads a new publisher's messages out of a
+    durable queue.
+
+    Two tests do notice such a rename today, and it is worth being precise about
+    why that is not enough. ``test_replay_rebuilds_a_replica_that_was_lost`` and
+    ``test_capacity_change_before_event_created_upserts_the_whole_row`` forge
+    wire messages with literal payload keys, so renaming ``capacity`` breaks
+    them -- with a bare ``KeyError: 'seats'`` raised inside a replica test,
+    which says nothing about the wire format having changed. They also cover
+    only the two event types they happen to forge; the other six, and the
+    envelope itself, had nothing checking their shape at all.
+
+    This is the test that fails in that case. The expected shape lives in
+    ``message_contracts.json``, and because it is a *file* rather than a second
+    copy of the code, updating it is a deliberate act that shows up in review as
+    a changed contract -- which is the moment to ask whether the consumers can
+    read both shapes, or whether the change needs a new message type.
+
+    What is pinned is the shape, not the values: field names, the JSON type of
+    each, and the envelope's own keys. Ids and timestamps vary per run and
+    nothing may depend on them.
+    """
+    from common.messaging import MESSAGE_TYPES
+
+    expected = json.loads(MESSAGE_CONTRACT_FILE.read_text(encoding="utf-8"))
+    observed = _observed_contract(service_databases)
+
+    # Every type is exercised above, so a new one cannot reach the wire without
+    # an entry here -- the roster test guarantees both ends exist, this one
+    # guarantees the shape between them was written down.
+    assert set(observed["payloads"]) == set(MESSAGE_TYPES), (
+        "the run did not publish one of every message type: missing "
+        f"{sorted(set(MESSAGE_TYPES) - set(observed['payloads']))}"
+    )
+
+    assert observed["envelope"] == expected["envelope"], (
+        "the envelope's own keys changed; every consumer reads these directly"
+    )
+    for message_type, shape in observed["payloads"].items():
+        assert shape == expected["payloads"].get(message_type), (
+            f"{message_type} no longer matches message_contracts.json:\n"
+            f"  published: {shape}\n"
+            f"  contract:  {expected['payloads'].get(message_type)}"
+        )
+    assert set(expected["payloads"]) == set(observed["payloads"]), (
+        "message_contracts.json names a type nothing publishes any more"
+    )
 
 def test_replay_rebuilds_a_replica_that_was_lost(service_databases, monkeypatch):
     """The hole the change-only messaging leaves, and the path that fills it.

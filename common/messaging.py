@@ -19,10 +19,12 @@ it uses ``publish_and_await``.
 import json
 import logging
 import os
+import queue
 import sqlite3
 import threading
 import time
 import uuid
+from concurrent.futures import Future
 from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Protocol, TypeVar
@@ -48,9 +50,52 @@ RETRY_DELAY_SECONDS = 0.05
 #: before giving up. Only logout uses it.
 ACK_TIMEOUT_SECONDS = 5.0
 
+# Each publisher worker owns its own Pika connection and channel. Logout can
+# wait for acknowledgements concurrently without sharing a non-thread-safe
+# BlockingConnection.
+PUBLISHER_WORKER_COUNT = 8
+
 #: How long the drainer sleeps when no commit has signalled it. A missed signal
 #: costs a second of latency, not a stuck message.
 DRAIN_BACKSTOP_SECONDS = 1.0
+
+
+class _PublisherWorker:
+    """Run broker operations on one thread that owns its Pika connection."""
+
+    def __init__(self, close_connection: Callable[[], None], name: str) -> None:
+        self._close_connection = close_connection
+        self._tasks: queue.Queue[
+            tuple[Callable[[], None | bool], Future[None | bool]] | None
+        ] = queue.Queue()
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+
+    def submit(self, operation: Callable[[], None | bool]) -> Future[None | bool]:
+        future: Future[None | bool] = Future()
+        self._tasks.put((operation, future))
+        return future
+
+    def stop(self) -> None:
+        self._tasks.put(None)
+
+    def join(self) -> None:
+        self._thread.join()
+
+    def _run(self) -> None:
+        while True:
+            task = self._tasks.get()
+            if task is None:
+                self._close_connection()
+                return
+
+            operation, future = task
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                future.set_result(operation())
+            except BaseException as error:
+                future.set_exception(error)
 
 
 class BrokerUnavailable(Exception):
@@ -495,9 +540,9 @@ class RabbitMQBroker:
     """The real transport.
 
     Publishing and consuming use separate connections, because a pika
-    ``BlockingConnection`` belongs to one thread: the drainer publishes from its
-    own thread while the consumer loop runs in another. A lock guards the
-    publishing connection, which both the drainer and a logout request use.
+    ``BlockingConnection`` belongs to one thread. A bounded set of publisher
+    workers therefore owns separate connections, allowing concurrent confirmed
+    publishes without sharing a channel.
 
     Every connection failure is raised as :class:`BrokerUnavailable`, which is
     what lets the drainer leave a message in the outbox and try again instead of
@@ -507,17 +552,51 @@ class RabbitMQBroker:
     def __init__(self, url: str | None = None) -> None:
         self._url = url or default_broker_url()
         self._handlers: dict[str, list[Callable[[dict], None]]] = {}
-        self._publish_lock = threading.Lock()
-        self._publish_connection = None
-        self._publish_channel = None
+        self._publisher_state = threading.local()
+        self._publisher_lock = threading.Lock()
+        self._publisher_workers: list[_PublisherWorker] = []
+        self._next_publisher = 0
+        self._closed = False
 
     # -- publishing ------------------------------------------------------
+
+    def _submit(self, operation: Callable[[], None | bool]) -> None | bool:
+        with self._publisher_lock:
+            if self._closed:
+                raise BrokerUnavailable("publisher is closed")
+            if not self._publisher_workers:
+                self._publisher_workers = [
+                    _PublisherWorker(
+                        self._close_publish_connection,
+                        f"rabbitmq-publisher-{index}",
+                    )
+                    for index in range(PUBLISHER_WORKER_COUNT)
+                ]
+            worker = self._publisher_workers[
+                self._next_publisher % len(self._publisher_workers)
+            ]
+            self._next_publisher += 1
+            future = worker.submit(operation)
+        return future.result()
+
+    def close(self) -> None:
+        """Stop publisher workers and close their thread-owned connections."""
+        with self._publisher_lock:
+            if self._closed:
+                return
+            self._closed = True
+            workers = tuple(self._publisher_workers)
+            for worker in workers:
+                worker.stop()
+        for worker in workers:
+            worker.join()
 
     def _channel(self):
         import pika
 
-        if self._publish_channel is not None and self._publish_channel.is_open:
-            return self._publish_channel
+        channel = getattr(self._publisher_state, "channel", None)
+        if channel is not None and channel.is_open:
+            return channel
         # A failed channel leaves a dead connection behind; without this each
         # failure leaked a socket and kept its exclusive reply queues alive.
         self._close_publish_connection()
@@ -528,9 +607,9 @@ class RabbitMQBroker:
             # process_data_events -- so with heartbeats on, the broker closes it
             # during any quiet spell and the next publish throws.
             parameters.heartbeat = 0
-            self._publish_connection = pika.BlockingConnection(parameters)
-            self._publish_channel = self._publish_connection.channel()
-            self._publish_channel.exchange_declare(
+            connection = pika.BlockingConnection(parameters)
+            channel = connection.channel()
+            channel.exchange_declare(
                 exchange=EXCHANGE, exchange_type="topic", durable=True
             )
             # Without confirms, basic_publish is fire-and-forget: a message the
@@ -538,17 +617,19 @@ class RabbitMQBroker:
             # dropped, and the outbox would mark it sent. With confirms, pika
             # raises instead, drain_once treats it as a transport failure, and
             # the row stays unsent.
-            self._publish_channel.confirm_delivery()
+            channel.confirm_delivery()
         except Exception as error:  # pika raises a family of connection errors
-            self._publish_connection = None
-            self._publish_channel = None
+            self._publisher_state.connection = None
+            self._publisher_state.channel = None
             raise BrokerUnavailable(str(error)) from error
-        return self._publish_channel
+        self._publisher_state.connection = connection
+        self._publisher_state.channel = channel
+        return channel
 
     def _close_publish_connection(self) -> None:
-        connection = self._publish_connection
-        self._publish_connection = None
-        self._publish_channel = None
+        connection = getattr(self._publisher_state, "connection", None)
+        self._publisher_state.connection = None
+        self._publisher_state.channel = None
         if connection is not None:
             try:
                 connection.close()
@@ -556,9 +637,12 @@ class RabbitMQBroker:
                 pass
 
     def publish(self, envelope: dict) -> None:
+        self._submit(lambda: self._publish(envelope))
+
+    def _publish(self, envelope: dict) -> None:
         import pika
 
-        with self._publish_lock, producer_span(
+        with producer_span(
             envelope.get("traceparent"), f"publish {envelope['type']}"
         ):
             channel = self._channel()
@@ -588,11 +672,23 @@ class RabbitMQBroker:
         dead everywhere. Returns False on timeout; the caller must then treat the
         operation as not done.
         """
+        delivered = self._submit(
+            lambda: self._publish_and_await(
+                envelope, consumer_count, timeout_seconds
+            )
+        )
+        if not isinstance(delivered, bool):
+            raise RuntimeError("publisher returned no acknowledgement result")
+        return delivered
+
+    def _publish_and_await(
+        self, envelope: dict, consumer_count: int, timeout_seconds: float
+    ) -> bool:
         import pika
 
         reply_queue = None
         try:
-            with self._publish_lock, producer_span(
+            with producer_span(
                 envelope.get("traceparent"), f"publish {envelope['type']}"
             ):
                 channel = self._channel()
@@ -618,7 +714,7 @@ class RabbitMQBroker:
                     if remaining <= 0:
                         break
                     # Yields to pika so the replies are actually read.
-                    self._publish_connection.process_data_events(
+                    self._publisher_state.connection.process_data_events(
                         time_limit=min(remaining, 0.25)
                     )
                     method, properties, _ = channel.basic_get(
@@ -638,9 +734,10 @@ class RabbitMQBroker:
         finally:
             # An exclusive queue lives as long as its connection, so leaving one
             # behind on the error path accumulates them on the broker.
-            if reply_queue is not None and self._publish_channel is not None:
+            channel = getattr(self._publisher_state, "channel", None)
+            if reply_queue is not None and channel is not None:
                 try:
-                    self._publish_channel.queue_delete(queue=reply_queue)
+                    channel.queue_delete(queue=reply_queue)
                 except Exception:
                     pass
 

@@ -4,6 +4,7 @@
 #
 #   ./tests/performance/run.sh work   # ServiceWorkUser  -- each service's own work
 #   ./tests/performance/run.sh auth   # AuthChurnUser    -- login/logout only
+#   ./tests/performance/run.sh web    # WebPageUser      -- the UI's pages, 3 hops each
 #
 # Expects a seeded stack:
 #   docker compose --profile tracing --profile metrics up -d --build
@@ -17,7 +18,8 @@ PROFILE="${1:-work}"
 case "$PROFILE" in
   work) USER_CLASS=ServiceWorkUser ;;
   auth) USER_CLASS=AuthChurnUser ;;
-  *) echo "usage: $0 [work|auth]" >&2; exit 2 ;;
+  web)  USER_CLASS=WebPageUser ;;
+  *) echo "usage: $0 [work|auth|web]" >&2; exit 2 ;;
 esac
 
 HOST="${API_BASE_URL:-http://127.0.0.1:9000}"

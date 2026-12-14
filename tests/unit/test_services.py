@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from fastapi.testclient import TestClient
 
+from common.messaging import InProcessBroker
 from common.security import hash_session_token
 from tests.unit.conftest import (
     DeferredBroker,
@@ -71,6 +72,20 @@ def test_the_services_together_cover_the_whole_api():
 
     assert union == set().union(*EXPECTED_ROUTES.values())
     assert sum(len(paths) for paths in served) == len(union), "a path is served twice"
+
+
+def test_service_closes_a_broker_that_has_a_close_method(tmp_path):
+    class CloseTrackingBroker(InProcessBroker):
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    broker = CloseTrackingBroker()
+    with TestClient(build_service_app("events", tmp_path / "events.sqlite3", broker)):
+        pass
+
+    assert broker.closed
 
 
 @pytest.mark.parametrize("name", sorted(EXPECTED_ROUTES))

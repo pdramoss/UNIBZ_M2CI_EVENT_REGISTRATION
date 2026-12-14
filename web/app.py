@@ -24,6 +24,7 @@ from flask_session import Session
 from flask_wtf.csrf import CSRFProtect
 
 from web.tracing import instrument as instrument_tracing
+from web.tracing import record_request_id
 
 csrf = CSRFProtect()
 
@@ -96,6 +97,23 @@ STATUS_MESSAGES = {
     503: "The service is unavailable right now. Try again in a moment.",
     504: "The service took too long to answer. Try again in a moment.",
 }
+
+
+def _request_id() -> str:
+    """The gateway's request id for this request, or empty without one.
+
+    Read in four places -- the span, the templates and each ``APIClient`` -- and
+    they must agree, because the id printed on an error page is the one someone
+    quotes and the one the log and the trace have to match. The interface never
+    mints one: an invented id would be in nobody else's log.
+
+    Guarded with ``has_request_context`` because the template context processor
+    also runs for a template rendered outside a request, where touching
+    ``request`` would raise.
+    """
+    if not has_request_context():
+        return ""
+    return request.headers.get("X-Request-ID", "")
 
 
 def _sentence(text: str) -> str:
@@ -261,28 +279,32 @@ def create_app(test_config: Mapping[str, object] | None = None) -> Flask:
     # the trace of the page that triggered them.
     instrument_tracing(app)
 
+    @app.before_request
+    def record_the_gateway_request_id():
+        """Put the gateway's id on this request's span, once, for every request.
+
+        Not in the context processor: that runs at render time, so a redirect --
+        which is what every successful form post answers with -- would carry no
+        id at all, and those are exactly the requests someone comes back asking
+        about. A no-op when tracing is off or the interface was reached without
+        the gateway.
+        """
+        record_request_id(_request_id())
+
     @app.context_processor
     def inject_template_defaults():
         """Values every template may use, including the error pages.
 
-        ``request_id`` is the gateway's, read from the header rather than minted
-        here -- the interface must never invent one, or the id on the page would
-        not be the id in anyone's log. It is empty when the interface is reached
-        without the gateway, and the error page then shows nothing rather than a
-        reference nobody can look up.
-
-        Guarded with ``has_request_context`` because a context processor also
-        runs for a template rendered outside a request, where touching
-        ``request`` would raise.
+        ``request_id`` is the gateway's, read by ``_request_id`` rather than
+        minted here -- the interface must never invent one, or the id on the
+        page would not be the id in anyone's log. It is empty when the interface
+        is reached without the gateway, and the error page then shows nothing
+        rather than a reference nobody can look up.
         """
         return {
             "resource_label": _resource_label,
             "field_errors": {},
-            "request_id": (
-                request.headers.get("X-Request-ID", "")
-                if has_request_context()
-                else ""
-            ),
+            "request_id": _request_id(),
         }
 
     @app.errorhandler(404)
@@ -322,7 +344,7 @@ def create_app(test_config: Mapping[str, object] | None = None) -> Flask:
             result = APIClient(
                 current_app.config["GATEWAY_URL"],
                 accept_language=request.headers.get("Accept-Language", ""),
-                request_id=request.headers.get("X-Request-ID", ""),
+                request_id=_request_id(),
             ).request(
                 "POST",
                 "/api/v1/auth/login",
@@ -360,7 +382,7 @@ def create_app(test_config: Mapping[str, object] | None = None) -> Flask:
                     current_app.config["GATEWAY_URL"],
                     token=token,
                     accept_language=request.headers.get("Accept-Language", ""),
-                    request_id=request.headers.get("X-Request-ID", ""),
+                    request_id=_request_id(),
                 ).request("POST", "/api/v1/auth/logout")
             except APIClientError as error:
                 error_message = str(error)
@@ -684,7 +706,7 @@ def _api_request(
         current_app.config["GATEWAY_URL"],
         token=token,
         accept_language=request.headers.get("Accept-Language", ""),
-        request_id=request.headers.get("X-Request-ID", ""),
+        request_id=_request_id(),
     )
     try:
         return client.request(method, path, payload)
